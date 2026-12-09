@@ -33,6 +33,7 @@ jobs:
             -target TikTokLiquidGlass \
             -configuration Release \
             -sdk iphoneos \
+            SWIFT_VERSION=5.0 \
             CONFIGURATION_BUILD_DIR="$PWD/build_out" \
             CODE_SIGN_IDENTITY="" \
             CODE_SIGNING_REQUIRED=NO \
