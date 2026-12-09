@@ -209,7 +209,7 @@ struct DirectMessage: Identifiable, Hashable {
 }
 
 struct ActivityNotification: Identifiable, Hashable {
-    let id: UUID
+    var id: UUID = UUID()
     let actor: String
     let actionText: String
     let timeAgo: String
