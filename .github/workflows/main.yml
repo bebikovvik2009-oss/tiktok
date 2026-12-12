@@ -1,4 +1,4 @@
-name: Build iOS IPA (Liquid Glass)
+name: Build LiquidGlassEdgeFix.dylib
 
 on:
   push:
@@ -6,47 +6,34 @@ on:
   workflow_dispatch:
 
 jobs:
-  build-ipa:
+  build-dylib:
     runs-on: macos-15
 
     steps:
-      - name: Checkout code
+      - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Show Xcode version
-        run: xcodebuild -version
-
-      - name: Build unsigned iOS app
+      - name: Compile LiquidGlassEdgeFix.dylib (arm64 iOS)
         run: |
-          PROJ_PATH=$(find . -name "TikTokLiquidGlass.xcodeproj" -maxdepth 3 | head -n 1)
-          if [ -z "$PROJ_PATH" ]; then
-            echo "TikTokLiquidGlass.xcodeproj not found!"
-            ls -la
-            exit 1
-          fi
-          PROJ_DIR=$(dirname "$PROJ_PATH")
-          echo "Found project in: $PROJ_DIR"
-          cd "$PROJ_DIR"
+          SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
+          xcrun --sdk iphoneos clang \
+            -arch arm64 \
+            -isysroot "$SDK_PATH" \
+            -miphoneos-version-min=15.0 \
+            -fobjc-arc \
+            -dynamiclib \
+            -install_name "@executable_path/Frameworks/LiquidGlassEdgeFix.dylib" \
+            -framework UIKit \
+            -framework Foundation \
+            -framework QuartzCore \
+            -framework CoreGraphics \
+            -O2 \
+            -o LiquidGlassEdgeFix.dylib \
+            LiquidGlassEdgeFix.m
 
-          xcodebuild \
-            -project TikTokLiquidGlass.xcodeproj \
-            -target TikTokLiquidGlass \
-            -configuration Release \
-            -sdk iphoneos \
-            SWIFT_VERSION=5.0 \
-            CONFIGURATION_BUILD_DIR="$PWD/build_out" \
-            CODE_SIGN_IDENTITY="" \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGNING_ALLOWED=NO \
-            build
-
-          mkdir -p Payload
-          cp -R "$PWD/build_out/TikTokLiquidGlass.app" Payload/
-          zip -r "$GITHUB_WORKSPACE/TikTokLiquidGlass.ipa" Payload
-
-      - name: Upload TikTokLiquidGlass.ipa artifact
+      - name: Upload dylib artifact
         uses: actions/upload-artifact@v4
         with:
-          name: TikTokLiquidGlass-IPA
-          path: TikTokLiquidGlass.ipa
+          name: LiquidGlassEdgeFix-dylib
+          path: LiquidGlassEdgeFix.dylib
           retention-days: 14
