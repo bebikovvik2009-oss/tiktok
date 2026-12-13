@@ -9,25 +9,78 @@
 #import <string.h>
 
 // ============================================================================
-// LiquidGlassEdgeFix v7
-// 1. Double-tap Profile button in bottom hotbar opens TikTok account switcher.
-// 2. Compact hotbar on scroll expands ONLY when scrolling UP (no idle timer);
-//    icons keep 100% size and center cleanly inside the selection pill.
-// 3. Smoother multi-stop bottom blur transition without blurring captions.
-// 4. Zero black flash & zero stock Liquid Glass flicker when exiting Comments
-//    or Settings (hooks transition glass proxies & lazy-resolves GTok symbols).
-// 5. Fixes blur disappearing after swiping left out of Creator Profile back
-//    to feed (rebinds _UIPortalView after detaches/hides & tracks feed scroll).
-// 6. Silent white progress bar only while scrubbing; GTok Settings toggle.
+// LiquidGlassEdgeFix v11 (Decoupled per-cell blur, zero hotbar resize, scroll-crash-proof)
+//
+// Features:
+// - Per-cell bottom blur overlay (LGFCellBlurOverlay) attached directly inside
+//   each video feed cell, completely independent of the floating hotbar.
+// - Silent pure-white progress bar (hidden when idle, visible only while scrubbing).
+// - Adaptive CADisplayLink FPS + pause in background; zero startup banner.
+// - Hotbar size customization completely removed — 100% native TikTok + GTok hotbar
+//   layout & buttons (zero icon/tab swaps).
+//
+// Fixes:
+// 1. Scroll crash fix:
+//    - Never mutates parent.subviews synchronously inside didMoveToWindow or
+//      removeFromSuperview, and never hooks removeFromSuperview or non-existent
+//      methods on AWEVideoPlayerView.
+//    - Never touches UIKit synchronously from LGFCellBlurOverlay -dealloc.
+//    - Verifies player.superview == parent before insertSubview:aboveSubview:.
+//    - Never calls copyPixelBuffer while scrolling or on incoming/outgoing cells;
+//      uses geometry + cover UIImageView during scroll, and only samples live
+//      TTPlayerView.copyPixelBuffer when completely settled & playing, with
+//      CFGetTypeID == CVPixelBufferGetTypeID(), strict 8-bit format whitelist
+//      (420v/420f/BGRA), and method type-encoding checks for videoAreaFrame/rotateType.
+// 2. Ultra-smooth invisible bottom blur transition (28pt 9-stop smoothstep mask,
+//    natural -1.0x reflection with 2pt seam overlap, 0.00-start matte veil,
+//    no blackSkirtView, no -2.6x stretching).
+// 3. Arbitrary-height black-bottom video detection (geometry gap >2.5pt +
+//    cover image & settled live frame pixel sampling right above dock seam).
+// 4. Keeps both per-cell bottom blur AND custom GTok Liquid Glass rendering
+//    continuously across Comments, Settings, Profile, and other menus with
+//    zero black flash and zero stock Liquid Glass flash.
+// 5. Restores double-tap on Profile button in hotbar to switch accounts using
+//    TikTok's native TTKTabBarProfileItem (customHandleDoubleClick /
+//    customHandleLongPress) + AB-test unlock + reliable sendEvent fallback.
 // ============================================================================
 
 typedef void (*LGFGTokTabBarFn)(UIView *);
 
-static NSString *const kLGFCompactOnScrollKey = @"LGFCompactTabBarOnScroll";
+// Dynamic CoreVideo / CoreFoundation typedefs & function pointers (loaded via dlsym)
+typedef void *LGFCVPixelBufferRef;
+typedef int32_t (*LGFCVLockFn)(LGFCVPixelBufferRef, uint64_t);
+typedef int32_t (*LGFCVUnlockFn)(LGFCVPixelBufferRef, uint64_t);
+typedef uint32_t (*LGFCVFormatFn)(LGFCVPixelBufferRef);
+typedef Boolean (*LGFCVIsPlanarFn)(LGFCVPixelBufferRef);
+typedef size_t (*LGFCVDimFn)(LGFCVPixelBufferRef);
+typedef void *(*LGFCVBaseFn)(LGFCVPixelBufferRef);
+typedef size_t (*LGFCVPlaneDimFn)(LGFCVPixelBufferRef, size_t);
+typedef void *(*LGFCVPlaneBaseFn)(LGFCVPixelBufferRef, size_t);
+typedef void (*LGFCVReleaseFn)(LGFCVPixelBufferRef);
+typedef unsigned long (*LGFCVTypeIDFn)(void);
+typedef unsigned long (*LGFCFGetTypeIDFn)(const void *);
 
-// Cached runtime classes & GTok symbols
+static LGFCVLockFn gCVLock = NULL;
+static LGFCVUnlockFn gCVUnlock = NULL;
+static LGFCVFormatFn gCVFormat = NULL;
+static LGFCVIsPlanarFn gCVIsPlanar = NULL;
+static LGFCVDimFn gCVWidth = NULL;
+static LGFCVDimFn gCVHeight = NULL;
+static LGFCVDimFn gCVBytesPerRow = NULL;
+static LGFCVBaseFn gCVBaseAddr = NULL;
+static LGFCVPlaneDimFn gCVPlaneWidth = NULL;
+static LGFCVPlaneDimFn gCVPlaneHeight = NULL;
+static LGFCVPlaneDimFn gCVPlaneBytesPerRow = NULL;
+static LGFCVPlaneBaseFn gCVPlaneBaseAddr = NULL;
+static LGFCVReleaseFn gCVRelease = NULL;
+static LGFCVTypeIDFn gCVGetTypeID = NULL;
+static LGFCFGetTypeIDFn gCFGetTypeID = NULL;
+static BOOL gCVAvailable = NO;
+
+// Cached runtime classes
 static Class gClsTTKTabBar = Nil;
 static Class gClsTTKFakeTabBar = Nil;
+static Class gClsTTKTabBarController = Nil;
 static Class gClsTTKTabBarButton = Nil;
 static Class gClsTTKTabBarProfileItem = Nil;
 static Class gClsTTKHybridABTest = Nil;
@@ -35,6 +88,7 @@ static Class gClsAWEUserService = Nil;
 static Class gClsTMUserServiceImp = Nil;
 static Class gClsTTKFeedPlayerContainer = Nil;
 static Class gClsAWEVideoPlayerView = Nil;
+static Class gClsTTPlayerView = Nil;
 static Class gClsProgressBar = Nil;
 static Class gClsDemaciaSlider = Nil;
 static Class gClsTTKTabBarBlurView = Nil;
@@ -42,21 +96,34 @@ static Class gClsUIPortalView = Nil;
 static Class gClsCAPortalLayer = Nil;
 static Class gClsCAFilter = Nil;
 static Class gClsAVPlayerLayer = Nil;
-static Class gClsGTokSettingsVC = Nil;
-static Class gClsGTokTabBarGlassVC = Nil;
-static Class gClsGTokTabBarOrganizerVC = Nil;
 
+// GTok exported functions
 static LGFGTokTabBarFn gGTokGlassApply = NULL;
 static LGFGTokTabBarFn gGTokOrganizerLayout = NULL;
 static BOOL gApplyingGTokStyle = NO;
-static BOOL gApplyingCompactLayout = NO;
 static CFTimeInterval gLastProfileDoubleTapTime = 0.0;
 static CFTimeInterval gLastDeferredGTokTime = 0.0;
+static CFTimeInterval gLastTouchMoveTime = 0.0;
+
+// Cached GTok custom glass appearance (prevents stock Liquid Glass flash during any transition)
+static UIVisualEffect *gCachedGTokEffect = nil;
+static UIUserInterfaceStyle gCachedGTokInterfaceStyle = UIUserInterfaceStyleUnspecified;
+static UIColor *gCachedGTokGlassBgColor = nil;
+static UIColor *gCachedGTokContentBgColor = nil;
+static CGFloat gCachedGTokCornerRadius = -1.0;
+static CALayerCornerCurve gCachedGTokCornerCurve = nil;
+static float gCachedGTokShadowOpacity = -1.0f;
+static CGFloat gCachedGTokShadowRadius = -1.0;
+static CGSize gCachedGTokShadowOffset = {0, 0};
+static UIColor *gCachedGTokShadowColor = nil;
+static UIColor *gCachedGTokPillBgColor = nil;
+static BOOL gHasCachedGTokGlass = NO;
 
 // Shared state
 static CGFloat gSettledEdge = 0.0;
 static NSHashTable<UIView *> *gAllPlayers = nil;
-static NSHashTable<UISwitch *> *gSettingsSwitches = nil;
+static NSMapTable<UIView *, id> *gOverlayByPlayer = nil;
+static NSHashTable<UIView *> *gAllTabBars = nil;
 
 // Scrubbing state
 static BOOL gIsScrubbing = NO;
@@ -65,18 +132,15 @@ static NSHashTable<UIView *> *gTrackedProgressBars = nil;
 static NSHashTable<UITouch *> *gCandidateScrubTouches = nil;
 static NSHashTable<UITouch *> *gActiveScrubTouches = nil;
 
+// Associated object keys
 static const void *kOrigMaskKey = &kOrigMaskKey;
 static const void *kEmptyMaskKey = &kEmptyMaskKey;
-static const void *kOrigBgColorKey = &kOrigBgColorKey;
 static const void *kTouchStartPtKey = &kTouchStartPtKey;
 static const void *kStyledWhiteKey = &kStyledWhiteKey;
-static const void *kLGFSettingsCardAttachedKey = &kLGFSettingsCardAttachedKey;
-static const void *kNormalGlassFrameKey = &kNormalGlassFrameKey;
-static const void *kNormalGlassRadiusKey = &kNormalGlassRadiusKey;
-static const void *kNormalPillFrameKey = &kNormalPillFrameKey;
-static const void *kNormalPillRadiusKey = &kNormalPillRadiusKey;
 static const void *kProfileGesturesConfiguredKey = &kProfileGesturesConfiguredKey;
+static const void *kImageBlackBottomCacheKey = &kImageBlackBottomCacheKey;
 
+// Forward declarations
 static void LGFApplyMaskToProgressBar(UIView *bar, BOOL hide, BOOL animated);
 static void LGFStyleProgressBarWhiteOnce(UIView *bar);
 static void LGFEnforceGTokGlassStyle(UIView *tabBar);
@@ -86,6 +150,7 @@ static UIView *LGFFindProfileTabButton(UIView *tabBar);
 static void LGFTriggerProfileAccountSwitch(void);
 static UIView *LGFFindLiquidGlassChromeView(UIView *tabBar);
 static UIView *LGFFindSelectionPillView(UIView *tabBar, UIView *chromeView);
+static void LGFCaptureGTokGlassSnapshot(UIView *tabBar);
 static void LGFCloneGTokGlassFromTabBar(UIView *tabBar, UIView *targetRoot);
 
 static void LGFResolveGTokSymbols(void) {
@@ -103,32 +168,53 @@ static void LGFResolveGTokSymbols(void) {
     }
 }
 
-static BOOL LGFCompactOnScrollEnabled(void) {
-    return [[NSUserDefaults standardUserDefaults] boolForKey:kLGFCompactOnScrollKey];
+static void LGFResolveCoreVideoSymbols(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        gCVLock = (LGFCVLockFn)dlsym(RTLD_DEFAULT, "CVPixelBufferLockBaseAddress");
+        gCVUnlock = (LGFCVUnlockFn)dlsym(RTLD_DEFAULT, "CVPixelBufferUnlockBaseAddress");
+        gCVFormat = (LGFCVFormatFn)dlsym(RTLD_DEFAULT, "CVPixelBufferGetPixelFormatType");
+        gCVIsPlanar = (LGFCVIsPlanarFn)dlsym(RTLD_DEFAULT, "CVPixelBufferIsPlanar");
+        gCVWidth = (LGFCVDimFn)dlsym(RTLD_DEFAULT, "CVPixelBufferGetWidth");
+        gCVHeight = (LGFCVDimFn)dlsym(RTLD_DEFAULT, "CVPixelBufferGetHeight");
+        gCVBytesPerRow = (LGFCVDimFn)dlsym(RTLD_DEFAULT, "CVPixelBufferGetBytesPerRow");
+        gCVBaseAddr = (LGFCVBaseFn)dlsym(RTLD_DEFAULT, "CVPixelBufferGetBaseAddress");
+        gCVPlaneWidth = (LGFCVPlaneDimFn)dlsym(RTLD_DEFAULT, "CVPixelBufferGetWidthOfPlane");
+        gCVPlaneHeight = (LGFCVPlaneDimFn)dlsym(RTLD_DEFAULT, "CVPixelBufferGetHeightOfPlane");
+        gCVPlaneBytesPerRow = (LGFCVPlaneDimFn)dlsym(RTLD_DEFAULT, "CVPixelBufferGetBytesPerRowOfPlane");
+        gCVPlaneBaseAddr = (LGFCVPlaneBaseFn)dlsym(RTLD_DEFAULT, "CVPixelBufferGetBaseAddressOfPlane");
+        gCVRelease = (LGFCVReleaseFn)dlsym(RTLD_DEFAULT, "CVPixelBufferRelease");
+        gCVGetTypeID = (LGFCVTypeIDFn)dlsym(RTLD_DEFAULT, "CVPixelBufferGetTypeID");
+        gCFGetTypeID = (LGFCFGetTypeIDFn)dlsym(RTLD_DEFAULT, "CFGetTypeID");
+        gCVAvailable = (gCVLock && gCVUnlock && gCVFormat && gCVIsPlanar &&
+                        gCVWidth && gCVHeight && gCVBytesPerRow && gCVBaseAddr &&
+                        gCVPlaneWidth && gCVPlaneHeight && gCVPlaneBytesPerRow && gCVPlaneBaseAddr &&
+                        gCVRelease && gCVGetTypeID && gCFGetTypeID);
+    });
 }
 
 static UIWindow *LGFKeyWindow(void) {
+    UIWindow *fallback = nil;
     for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
-        if (scene.activationState != UISceneActivationStateForegroundActive) continue;
+        if (scene.activationState != UISceneActivationStateForegroundActive &&
+            scene.activationState != UISceneActivationStateForegroundInactive) continue;
         if (![scene isKindOfClass:[UIWindowScene class]]) continue;
         UIWindowScene *ws = (UIWindowScene *)scene;
         for (UIWindow *w in ws.windows) {
+            if (w.hidden || w.alpha < 0.01) continue;
             if (w.isKeyWindow) return w;
+            if (!fallback) fallback = w;
         }
-        if (ws.windows.firstObject) return ws.windows.firstObject;
     }
-    return nil;
+    return fallback;
 }
 
 static void LGFInitCachedClasses(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        [[NSUserDefaults standardUserDefaults] registerDefaults:@{
-            kLGFCompactOnScrollKey: @YES
-        }];
-
         gClsTTKTabBar = NSClassFromString(@"TTKTabBar");
         gClsTTKFakeTabBar = NSClassFromString(@"TTKFakeTabBar");
+        gClsTTKTabBarController = NSClassFromString(@"TTKTabBarController");
         gClsTTKTabBarButton = NSClassFromString(@"TTKTabBarButton");
         gClsTTKTabBarProfileItem = NSClassFromString(@"TTKTabBarProfileItem");
         gClsTTKHybridABTest = NSClassFromString(@"TTKHybridABTest");
@@ -136,6 +222,7 @@ static void LGFInitCachedClasses(void) {
         gClsTMUserServiceImp = NSClassFromString(@"TMUserServiceImp");
         gClsTTKFeedPlayerContainer = NSClassFromString(@"TTKFeedPlayerContainerView");
         gClsAWEVideoPlayerView = NSClassFromString(@"AWEVideoPlayerView");
+        gClsTTPlayerView = NSClassFromString(@"TTPlayerView");
         gClsProgressBar = NSClassFromString(@"AWEFeedPlayerBottomProgressBar");
         gClsDemaciaSlider = NSClassFromString(@"AWEDemaciaPlayerProgressSlider");
         gClsTTKTabBarBlurView = NSClassFromString(@"TTKTabBarBlurView");
@@ -144,14 +231,12 @@ static void LGFInitCachedClasses(void) {
         gClsCAFilter = NSClassFromString(@"CAFilter");
         gClsAVPlayerLayer = NSClassFromString(@"AVPlayerLayer");
 
-        gClsGTokSettingsVC = NSClassFromString(@"GTokSettingsViewController");
-        gClsGTokTabBarGlassVC = NSClassFromString(@"GTokTabBarGlassViewController");
-        gClsGTokTabBarOrganizerVC = NSClassFromString(@"GTokTabBarOrganizerViewController");
-
         LGFResolveGTokSymbols();
+        LGFResolveCoreVideoSymbols();
 
         gAllPlayers = [NSHashTable weakObjectsHashTable];
-        gSettingsSwitches = [NSHashTable weakObjectsHashTable];
+        gOverlayByPlayer = [NSMapTable weakToStrongObjectsMapTable];
+        gAllTabBars = [NSHashTable weakObjectsHashTable];
         gTrackedProgressBars = [NSHashTable weakObjectsHashTable];
         gCandidateScrubTouches = [NSHashTable weakObjectsHashTable];
         gActiveScrubTouches = [NSHashTable weakObjectsHashTable];
@@ -324,7 +409,7 @@ static void LGFScheduleHideScrubber(void) {
 }
 
 // ============================================================================
-// Swift Subview Reader, Glass/Pill Discovery & Account Switch Helpers
+// Swift Subview Reader, Glass/Pill Discovery, Snapshot Cloning & Account Switch
 // ============================================================================
 
 static UIView *LGFReadSwiftSubviewIvar(UIView *owner, const char *ivarName) {
@@ -374,7 +459,9 @@ static BOOL LGFIsProtectedTabGlassView(UIView *v) {
             [cls containsString:@"Selection"] ||
             [cls containsString:@"Button"] ||
             [cls containsString:@"Content"] ||
-            [cls containsString:@"GTok"]);
+            [cls containsString:@"GTok"] ||
+            [cls containsString:@"Platter"] ||
+            [cls containsString:@"Capsule"]);
 }
 
 static UIView *LGFFindLiquidGlassChromeView(UIView *tabBar) {
@@ -401,7 +488,7 @@ static UIView *LGFFindLiquidGlassChromeView(UIView *tabBar) {
 
         if (!v.hidden && v.alpha >= 0.05 && [v isKindOfClass:[UIVisualEffectView class]]) {
             CGRect r = v.bounds;
-            if (r.size.width >= tbW * 0.60 && r.size.height >= 36.0 && r.size.width > bestW) {
+            if (r.size.width >= tbW * 0.55 && r.size.height >= 34.0 && r.size.width > bestW) {
                 bestW = r.size.width;
                 best = (UIVisualEffectView *)v;
             }
@@ -446,9 +533,9 @@ static UIView *LGFFindSelectionPillView(UIView *tabBar, UIView *chromeView) {
                 [cls containsString:@"Separator"]) continue;
 
             CGRect r = sub.bounds;
-            if (r.size.width >= 32.0 && r.size.width <= tbW * 0.48 &&
-                r.size.height >= 28.0 && r.size.height <= 72.0 &&
-                sub.layer.cornerRadius >= 12.0) {
+            if (r.size.width >= 30.0 && r.size.width <= tbW * 0.48 &&
+                r.size.height >= 26.0 && r.size.height <= 76.0 &&
+                sub.layer.cornerRadius >= 10.0) {
                 NSInteger score = 1;
                 if ([cls containsString:@"Pill"] || [cls containsString:@"Selection"]) score += 10;
                 if (chromeView && [chromeView isKindOfClass:[UIVisualEffectView class]] &&
@@ -465,53 +552,109 @@ static UIView *LGFFindSelectionPillView(UIView *tabBar, UIView *chromeView) {
     return best;
 }
 
-static void LGFCloneGTokGlassFromTabBar(UIView *tabBar, UIView *targetRoot) {
-    if (!tabBar || !targetRoot) return;
+static void LGFCaptureGTokGlassSnapshot(UIView *tabBar) {
+    if (!tabBar) return;
     UIView *srcChrome = LGFFindLiquidGlassChromeView(tabBar);
+    if (![srcChrome isKindOfClass:[UIVisualEffectView class]]) return;
+    UIVisualEffectView *srcGlass = (UIVisualEffectView *)srcChrome;
+
+    if (srcGlass.effect) {
+        gCachedGTokEffect = [srcGlass.effect conformsToProtocol:@protocol(NSCopying)]
+            ? [srcGlass.effect copy]
+            : srcGlass.effect;
+    }
+    gCachedGTokInterfaceStyle = srcGlass.overrideUserInterfaceStyle;
+    gCachedGTokGlassBgColor = srcGlass.backgroundColor;
+    gCachedGTokContentBgColor = srcGlass.contentView.backgroundColor;
+    gCachedGTokCornerRadius = srcGlass.layer.cornerRadius;
+    gCachedGTokCornerCurve = srcGlass.layer.cornerCurve;
+    gCachedGTokShadowOpacity = srcGlass.layer.shadowOpacity;
+    gCachedGTokShadowRadius = srcGlass.layer.shadowRadius;
+    gCachedGTokShadowOffset = srcGlass.layer.shadowOffset;
+    gCachedGTokShadowColor = srcGlass.layer.shadowColor ? [UIColor colorWithCGColor:srcGlass.layer.shadowColor] : nil;
+
+    UIView *pill = LGFFindSelectionPillView(tabBar, srcGlass);
+    if (pill) {
+        gCachedGTokPillBgColor = pill.backgroundColor;
+    }
+    gHasCachedGTokGlass = YES;
+}
+
+static void LGFApplyGlassPropertiesToEffectView(UIVisualEffectView *dstGlass, UIVisualEffectView *srcGlass) {
+    if (!dstGlass) return;
+    if (srcGlass) {
+        if (srcGlass.effect) {
+            dstGlass.effect = [srcGlass.effect conformsToProtocol:@protocol(NSCopying)]
+                ? [srcGlass.effect copy]
+                : srcGlass.effect;
+        }
+        dstGlass.overrideUserInterfaceStyle = srcGlass.overrideUserInterfaceStyle;
+        dstGlass.backgroundColor = srcGlass.backgroundColor;
+        dstGlass.contentView.backgroundColor = srcGlass.contentView.backgroundColor;
+        dstGlass.layer.cornerRadius = srcGlass.layer.cornerRadius;
+        dstGlass.layer.cornerCurve = srcGlass.layer.cornerCurve;
+        dstGlass.layer.shadowOpacity = srcGlass.layer.shadowOpacity;
+        dstGlass.layer.shadowRadius = srcGlass.layer.shadowRadius;
+        dstGlass.layer.shadowOffset = srcGlass.layer.shadowOffset;
+        dstGlass.layer.shadowColor = srcGlass.layer.shadowColor;
+        if (srcGlass.layer.shadowPath) {
+            dstGlass.layer.shadowPath = srcGlass.layer.shadowPath;
+        }
+    } else if (gHasCachedGTokGlass) {
+        if (gCachedGTokEffect) {
+            dstGlass.effect = [gCachedGTokEffect conformsToProtocol:@protocol(NSCopying)]
+                ? [gCachedGTokEffect copy]
+                : gCachedGTokEffect;
+        }
+        dstGlass.overrideUserInterfaceStyle = gCachedGTokInterfaceStyle;
+        if (gCachedGTokGlassBgColor) dstGlass.backgroundColor = gCachedGTokGlassBgColor;
+        if (gCachedGTokContentBgColor) dstGlass.contentView.backgroundColor = gCachedGTokContentBgColor;
+        if (gCachedGTokCornerRadius >= 0.0) dstGlass.layer.cornerRadius = gCachedGTokCornerRadius;
+        if (gCachedGTokCornerCurve) dstGlass.layer.cornerCurve = gCachedGTokCornerCurve;
+        if (gCachedGTokShadowOpacity >= 0.0f) dstGlass.layer.shadowOpacity = gCachedGTokShadowOpacity;
+        if (gCachedGTokShadowRadius >= 0.0) dstGlass.layer.shadowRadius = gCachedGTokShadowRadius;
+        dstGlass.layer.shadowOffset = gCachedGTokShadowOffset;
+        if (gCachedGTokShadowColor) dstGlass.layer.shadowColor = gCachedGTokShadowColor.CGColor;
+    }
+}
+
+static void LGFCloneGTokGlassFromTabBar(UIView *tabBar, UIView *targetRoot) {
+    if (!targetRoot) return;
+    UIView *srcChrome = tabBar ? LGFFindLiquidGlassChromeView(tabBar) : nil;
     UIVisualEffectView *srcGlass = [srcChrome isKindOfClass:[UIVisualEffectView class]]
         ? (UIVisualEffectView *)srcChrome
         : nil;
+    UIView *srcPill = tabBar ? LGFFindSelectionPillView(tabBar, srcGlass) : nil;
+    CGFloat minGlassW = tabBar ? (tabBar.bounds.size.width * 0.45) : 140.0;
 
     NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:targetRoot];
     NSInteger visited = 0;
-    while (stack.count > 0 && visited < 60) {
+    while (stack.count > 0 && visited < 80) {
         UIView *v = stack.lastObject;
         [stack removeLastObject];
         visited++;
 
-        if (srcGlass && [v isKindOfClass:[UIVisualEffectView class]] &&
-            v.bounds.size.width >= tabBar.bounds.size.width * 0.50) {
-            UIVisualEffectView *dstGlass = (UIVisualEffectView *)v;
-            if (srcGlass.effect) {
-                dstGlass.effect = [srcGlass.effect conformsToProtocol:@protocol(NSCopying)]
-                    ? [srcGlass.effect copy]
-                    : srcGlass.effect;
-            }
-            dstGlass.overrideUserInterfaceStyle = srcGlass.overrideUserInterfaceStyle;
-            dstGlass.backgroundColor = srcGlass.backgroundColor;
-            dstGlass.contentView.backgroundColor = srcGlass.contentView.backgroundColor;
-            dstGlass.layer.cornerRadius = srcGlass.layer.cornerRadius;
-            dstGlass.layer.cornerCurve = srcGlass.layer.cornerCurve;
-            dstGlass.layer.shadowOpacity = srcGlass.layer.shadowOpacity;
-            dstGlass.layer.shadowRadius = srcGlass.layer.shadowRadius;
-            dstGlass.layer.shadowOffset = srcGlass.layer.shadowOffset;
-            dstGlass.layer.shadowColor = srcGlass.layer.shadowColor;
-            if (srcGlass.layer.shadowPath) {
-                dstGlass.layer.shadowPath = srcGlass.layer.shadowPath;
-            }
+        if ([v isKindOfClass:[UIVisualEffectView class]] && v.bounds.size.width >= minGlassW) {
+            LGFApplyGlassPropertiesToEffectView((UIVisualEffectView *)v, srcGlass);
         }
 
         NSString *cls = NSStringFromClass([v class]);
+        if ([cls containsString:@"Pill"] || [cls containsString:@"Selection"]) {
+            UIColor *pillBg = srcPill ? srcPill.backgroundColor : gCachedGTokPillBgColor;
+            if (pillBg) v.backgroundColor = pillBg;
+        }
+
         if (!LGFIsProtectedTabGlassView(v)) {
-            if ([cls rangeOfString:@"TabBarBackgroundView"].location != NSNotFound ||
+            if ([cls rangeOfString:@"TabBarBackground"].location != NSNotFound ||
                 (gClsTTKTabBarBlurView && [v isKindOfClass:gClsTTKTabBarBlurView]) ||
-                [cls isEqualToString:@"TTKTabBarBlurView"]) {
+                [cls isEqualToString:@"TTKTabBarBlurView"] ||
+                [cls containsString:@"Separator"] ||
+                [cls containsString:@"GradientView"]) {
                 v.hidden = YES;
             } else if (![v isKindOfClass:[UIVisualEffectView class]] && v.backgroundColor) {
                 CGFloat r = 0, g = 0, b = 0, a = 0;
                 if ([v.backgroundColor getRed:&r green:&g blue:&b alpha:&a]) {
-                    if (a > 0.05 && r < 0.12 && g < 0.12 && b < 0.12 &&
-                        v.bounds.size.width >= tabBar.bounds.size.width * 0.60) {
+                    if (a > 0.05 && r < 0.12 && g < 0.12 && b < 0.12 && v.bounds.size.width >= minGlassW) {
                         v.backgroundColor = [UIColor clearColor];
                     }
                 }
@@ -524,8 +667,76 @@ static void LGFCloneGTokGlassFromTabBar(UIView *tabBar, UIView *targetRoot) {
     }
 }
 
+static BOOL LGFIsPlusOrShootButton(UIView *btn) {
+    if (!btn) return NO;
+    NSString *cls = NSStringFromClass([btn class]);
+    if ([cls containsString:@"Plus"] || [cls containsString:@"Shoot"] || [cls containsString:@"Publish"]) {
+        return YES;
+    }
+    NSString *aid = btn.accessibilityIdentifier ?: @"";
+    NSString *albl = btn.accessibilityLabel ?: @"";
+    if ([aid localizedCaseInsensitiveContainsString:@"plus"] ||
+        [aid localizedCaseInsensitiveContainsString:@"shoot"] ||
+        [aid localizedCaseInsensitiveContainsString:@"create"] ||
+        [albl localizedCaseInsensitiveContainsString:@"create"] ||
+        [albl localizedCaseInsensitiveContainsString:@"создать"]) {
+        return YES;
+    }
+    return NO;
+}
+
+static NSArray<UIView *> *LGFCollectTabBarButtons(UIView *tabBar) {
+    if (!tabBar) return @[];
+    NSMutableArray<UIView *> *buttons = [NSMutableArray array];
+    NSMutableSet<NSValue *> *seen = [NSMutableSet set];
+
+    SEL buttonsSel = NSSelectorFromString(@"buttons");
+    if ([tabBar respondsToSelector:buttonsSel]) {
+        id arr = ((id (*)(id, SEL))objc_msgSend)(tabBar, buttonsSel);
+        if ([arr isKindOfClass:[NSArray class]]) {
+            for (id item in (NSArray *)arr) {
+                if ([item isKindOfClass:[UIView class]]) {
+                    UIView *bv = (UIView *)item;
+                    if (!bv.hidden && bv.alpha >= 0.05 && bv.bounds.size.width > 1.0) {
+                        NSValue *k = [NSValue valueWithPointer:(__bridge const void *)bv];
+                        if (![seen containsObject:k]) {
+                            [seen addObject:k];
+                            [buttons addObject:bv];
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    UIView *glassView = LGFFindLiquidGlassChromeView(tabBar);
+    NSMutableArray<UIView *> *roots = [NSMutableArray arrayWithObject:tabBar];
+    if ([glassView isKindOfClass:[UIVisualEffectView class]]) {
+        [roots addObject:((UIVisualEffectView *)glassView).contentView];
+    }
+    for (UIView *root in roots) {
+        for (UIView *sub in root.subviews) {
+            if (sub.hidden || sub.alpha < 0.05 || sub.bounds.size.width <= 1.0) continue;
+            NSString *cls = NSStringFromClass([sub class]);
+            BOOL isBtn = (gClsTTKTabBarButton && [sub isKindOfClass:gClsTTKTabBarButton]) ||
+                         LGFIsPlusOrShootButton(sub) ||
+                         ([cls containsString:@"TabBarButton"] && ![cls containsString:@"ContentView"]);
+            if (isBtn) {
+                NSValue *k = [NSValue valueWithPointer:(__bridge const void *)sub];
+                if (![seen containsObject:k]) {
+                    [seen addObject:k];
+                    [buttons addObject:sub];
+                }
+            }
+        }
+    }
+    return buttons;
+}
+
 static UIView *LGFFindProfileTabButton(UIView *tabBar) {
     if (!tabBar) return nil;
+    NSArray<UIView *> *buttons = LGFCollectTabBarButtons(tabBar);
+    if (buttons.count == 0) return nil;
 
     NSInteger profileType = NSNotFound;
     id profileItem = nil;
@@ -537,54 +748,6 @@ static UIView *LGFFindProfileTabButton(UIView *tabBar) {
         SEL itemTypeSel = NSSelectorFromString(@"itemType");
         if (profileItem && [profileItem respondsToSelector:itemTypeSel]) {
             profileType = ((NSInteger (*)(id, SEL))objc_msgSend)(profileItem, itemTypeSel);
-        }
-    }
-
-    NSMutableArray<UIView *> *buttons = [NSMutableArray array];
-    NSMutableSet<NSValue *> *seen = [NSMutableSet set];
-
-    SEL buttonsSel = NSSelectorFromString(@"buttons");
-    if ([tabBar respondsToSelector:buttonsSel]) {
-        id arr = ((id (*)(id, SEL))objc_msgSend)(tabBar, buttonsSel);
-        if ([arr isKindOfClass:[NSArray class]]) {
-            for (id item in (NSArray *)arr) {
-                if ([item isKindOfClass:[UIView class]]) {
-                    UIView *bv = (UIView *)item;
-                    if (!bv.hidden && bv.alpha >= 0.05) {
-                        [seen addObject:[NSValue valueWithPointer:(__bridge const void *)bv]];
-                        [buttons addObject:bv];
-                    }
-                }
-            }
-        }
-    }
-
-    if (buttons.count == 0) {
-        NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithArray:tabBar.subviews];
-        NSMutableArray<NSNumber *> *depths = [NSMutableArray array];
-        for (NSUInteger i = 0; i < tabBar.subviews.count; i++) [depths addObject:@1];
-        NSInteger visited = 0;
-        while (queue.count > 0 && visited < 60) {
-            UIView *v = queue.firstObject;
-            NSInteger d = [depths.firstObject integerValue];
-            [queue removeObjectAtIndex:0];
-            [depths removeObjectAtIndex:0];
-            visited++;
-
-            if (!v.hidden && v.alpha >= 0.05 && gClsTTKTabBarButton && [v isKindOfClass:gClsTTKTabBarButton]) {
-                NSValue *key = [NSValue valueWithPointer:(__bridge const void *)v];
-                if (![seen containsObject:key]) {
-                    [seen addObject:key];
-                    [buttons addObject:v];
-                }
-                continue;
-            }
-            if (d < 2) {
-                for (UIView *sub in v.subviews) {
-                    [queue addObject:sub];
-                    [depths addObject:@(d + 1)];
-                }
-            }
         }
     }
 
@@ -627,8 +790,7 @@ static UIView *LGFFindProfileTabButton(UIView *tabBar) {
     UIView *rightmost = nil;
     CGFloat maxX = -CGFLOAT_MAX;
     for (UIView *btn in buttons) {
-        NSString *cls = NSStringFromClass([btn class]);
-        if ([cls containsString:@"Plus"]) continue;
+        if (LGFIsPlusOrShootButton(btn)) continue;
         CGRect r = [btn convertRect:btn.bounds toView:tabBar];
         if (CGRectGetMaxX(r) > maxX) {
             maxX = CGRectGetMaxX(r);
@@ -712,111 +874,202 @@ static void LGFTriggerProfileAccountSwitch(void) {
 }
 
 // ============================================================================
-// Actual Rendered Video Bottom Detection (Stops Blur on Black-Bottom Videos)
+// Orientation-Aware Pixel Sampling (Arbitrary-Height Black Bar Detection)
 // ============================================================================
 
-static BOOL LGFIsVideoRenderLayer(CALayer *layer) {
-    if (!layer) return NO;
-    if (gClsAVPlayerLayer && [layer isKindOfClass:gClsAVPlayerLayer]) return YES;
-    NSString *cls = NSStringFromClass([layer class]);
-    return ([cls containsString:@"Metal"] ||
-            [cls containsString:@"EAGL"] ||
-            [cls containsString:@"AVPlayerLayer"] ||
-            [cls containsString:@"SampleBufferDisplayLayer"]);
+static BOOL LGFMethodReturnStartsWith(id obj, SEL sel, const char *prefix) {
+    if (!obj || !sel || !prefix) return NO;
+    Method m = class_getInstanceMethod(object_getClass(obj), sel);
+    if (!m) return NO;
+    const char *enc = method_getTypeEncoding(m);
+    if (!enc) return NO;
+    return (strncmp(enc, prefix, strlen(prefix)) == 0);
 }
 
-static BOOL LGFIsVideoRenderView(UIView *v) {
-    if (!v) return NO;
-    if ([v isKindOfClass:[UIImageView class]] && ((UIImageView *)v).image != nil) return YES;
-    if (gClsAWEVideoPlayerView && [v isKindOfClass:gClsAWEVideoPlayerView]) return YES;
-    NSString *cls = NSStringFromClass([v class]);
-    return ([cls containsString:@"Render"] ||
-            [cls containsString:@"Metal"] ||
-            [cls containsString:@"VideoView"] ||
-            [cls containsString:@"PlayerView"] ||
-            [cls containsString:@"GLView"]);
-}
+static BOOL LGFAnalyzeLumaRowIsBlack(const uint8_t *samples, NSInteger count, BOOL isVideoRangeYUV) {
+    if (!samples || count < 6) return NO;
+    // Video-range YUV ('420v') black is Y=16 (compressed black bars up to Y~28).
+    // Full-range RGB/YUV ('420f') black is 0 (compressed black bars up to ~20).
+    NSInteger blackThresh = isVideoRangeYUV ? 28 : 20;
+    NSInteger meanMax = isVideoRangeYUV ? 23 : 15;
+    NSInteger brightPeakThresh = isVideoRangeYUV ? 48 : 40;
 
-static CGFloat LGFActualVideoBottomY(UIView *player, UIWindow *win) {
-    if (!player || !win) return 0.0;
-    CGRect pr = [player convertRect:player.bounds toView:win];
-    CGFloat videoMaxY = CGRectGetMaxY(pr);
-    CGFloat winW = win.bounds.size.width;
-    CGFloat winH = win.bounds.size.height;
+    NSInteger sum = 0;
+    NSInteger darkCount = 0;
+    NSInteger brightCount = 0;
+    NSInteger minVal = 255;
+    NSInteger maxVal = 0;
 
-    NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:player];
-    NSInteger visited = 0;
-    while (stack.count > 0 && visited < 30) {
-        UIView *v = stack.lastObject;
-        [stack removeLastObject];
-        visited++;
-
-        if (v.hidden || v.alpha < 0.05) continue;
-
-        CGRect vrInWin = [v convertRect:v.bounds toView:win];
-        if (vrInWin.size.width < winW * 0.55 || vrInWin.size.height < winH * 0.20) continue;
-
-        SEL videoRectSel = NSSelectorFromString(@"videoRect");
-        if (gClsAVPlayerLayer && [v.layer isKindOfClass:gClsAVPlayerLayer] &&
-            [v.layer respondsToSelector:videoRectSel]) {
-            CGRect vr = ((CGRect (*)(id, SEL))objc_msgSend)(v.layer, videoRectSel);
-            if (!CGRectIsEmpty(vr) && vr.size.width >= winW * 0.55 && vr.size.height > winH * 0.20) {
-                CGRect mapped = [v convertRect:vr toView:win];
-                CGFloat mMaxY = CGRectGetMaxY(mapped);
-                if (mMaxY > winH * 0.45 && mMaxY < videoMaxY) {
-                    videoMaxY = mMaxY;
-                }
-            }
-        }
-
-        for (CALayer *sublayer in v.layer.sublayers) {
-            if (sublayer.hidden || sublayer.opacity < 0.05) continue;
-            if (!LGFIsVideoRenderLayer(sublayer)) continue;
-
-            CGRect targetLocal = sublayer.bounds;
-            BOOL hasVideoRect = NO;
-            if (gClsAVPlayerLayer && [sublayer isKindOfClass:gClsAVPlayerLayer] &&
-                [sublayer respondsToSelector:videoRectSel]) {
-                CGRect vr = ((CGRect (*)(id, SEL))objc_msgSend)(sublayer, videoRectSel);
-                if (!CGRectIsEmpty(vr) && vr.size.height > winH * 0.20) {
-                    targetLocal = vr;
-                    hasVideoRect = YES;
-                }
-            }
-
-            CGRect mapped = hasVideoRect
-                ? [sublayer convertRect:targetLocal toLayer:win.layer]
-                : [v.layer convertRect:sublayer.frame toLayer:win.layer];
-            if (mapped.size.width >= winW * 0.55 && mapped.size.height >= winH * 0.20) {
-                CGFloat mMaxY = CGRectGetMaxY(mapped);
-                if (mMaxY > winH * 0.45 && mMaxY < videoMaxY) {
-                    videoMaxY = mMaxY;
-                }
-            }
-        }
-
-        if (v != player && LGFIsVideoRenderView(v)) {
-            CGFloat vMaxY = CGRectGetMaxY(vrInWin);
-            if (vMaxY > winH * 0.45 && vMaxY < videoMaxY) {
-                videoMaxY = vMaxY;
-            }
-        }
-
-        for (UIView *sub in v.subviews) {
-            [stack addObject:sub];
-        }
+    for (NSInteger i = 0; i < count; i++) {
+        NSInteger y = samples[i];
+        sum += y;
+        if (y <= blackThresh) darkCount++;
+        if (y >= brightPeakThresh) brightCount++;
+        if (y < minVal) minVal = y;
+        if (y > maxVal) maxVal = y;
     }
 
-    return videoMaxY;
+    double mean = (double)sum / (double)count;
+    double darkFrac = (double)darkCount / (double)count;
+
+    // Require uniform near-black band across the bottom strip
+    if (darkFrac >= 0.85 && mean <= meanMax && brightCount <= 1) {
+        return YES;
+    }
+    // Also catch solid dark-gray letterbox bars (very low variance and very dark)
+    if (darkFrac >= 0.78 && mean <= (meanMax + 3) && (maxVal - minVal) <= 14) {
+        return YES;
+    }
+    return NO;
+}
+
+static BOOL LGFSamplePixelBufferBottomIsBlack(LGFCVPixelBufferRef pb,
+                                              CGFloat normYStart,
+                                              CGFloat normYEnd,
+                                              NSInteger rotateType,
+                                              BOOL viewIsPortrait) {
+    if (!pb || !gCVAvailable) return NO;
+    if (gCFGetTypeID(pb) != gCVGetTypeID()) return NO;
+
+    uint32_t fmt = gCVFormat(pb);
+    // Strict whitelist of uncompressed 8-bit formats only (420v, 420f, BGRA).
+    // Skips 10-bit HDR and Apple hardware-compressed IOSurfaces safely without touching raw memory.
+    BOOL is420v = (fmt == 0x34323076);
+    BOOL is420f = (fmt == 0x34323066);
+    BOOL isBGRA = (fmt == 0x42475241);
+    if (!is420v && !is420f && !isBGRA) return NO;
+
+    if (gCVLock(pb, 1 /* kCVPixelBufferLock_ReadOnly */) != 0) return NO;
+
+    BOOL result = NO;
+    Boolean planar = gCVIsPlanar(pb);
+    BOOL isVideoRangeYUV = is420v;
+
+    size_t bufW = 0, bufH = 0, bpr = 0;
+    const uint8_t *base = NULL;
+
+    if (planar) {
+        bufW = gCVPlaneWidth(pb, 0);
+        bufH = gCVPlaneHeight(pb, 0);
+        bpr = gCVPlaneBytesPerRow(pb, 0);
+        base = (const uint8_t *)gCVPlaneBaseAddr(pb, 0);
+    } else {
+        bufW = gCVWidth(pb);
+        bufH = gCVHeight(pb);
+        bpr = gCVBytesPerRow(pb);
+        base = (const uint8_t *)gCVBaseAddr(pb);
+    }
+
+    size_t minBpr = (isBGRA && !planar) ? (bufW * 4) : bufW;
+    if (base && bufW >= 16 && bufH >= 16 && bpr >= minBpr && bufW <= 8192 && bufH <= 8192) {
+        // Normalize rotateType into degrees (0, 90, 180, 270)
+        NSInteger rotDeg = 0;
+        if (rotateType == 1 || rotateType == 90) rotDeg = 90;
+        else if (rotateType == 2 || rotateType == 180) rotDeg = 180;
+        else if (rotateType == 3 || rotateType == 270) rotDeg = 270;
+        else if (viewIsPortrait && bufW > bufH * 1.15) rotDeg = 90;
+
+        CGFloat y0 = MAX(0.0, MIN(0.998, normYStart));
+        CGFloat y1 = MAX(y0, MIN(0.998, normYEnd));
+        const int kRows = 3;
+        const int kCols = 20;
+        uint8_t rowSamples[kRows * kCols];
+        int sampleIdx = 0;
+
+        for (int r = 0; r < kRows; r++) {
+            CGFloat t = (kRows > 1) ? ((CGFloat)r / (CGFloat)(kRows - 1)) : 0.5;
+            CGFloat vy = y0 + (y1 - y0) * t;
+            for (int c = 0; c < kCols; c++) {
+                CGFloat vx = 0.10 + 0.80 * ((CGFloat)c / (CGFloat)(kCols - 1));
+                CGFloat bx = vx, by = vy;
+                if (rotDeg == 90) {
+                    bx = vy;
+                    by = 1.0 - vx;
+                } else if (rotDeg == 180) {
+                    bx = 1.0 - vx;
+                    by = 1.0 - vy;
+                } else if (rotDeg == 270) {
+                    bx = 1.0 - vy;
+                    by = vx;
+                }
+                size_t px = (size_t)MIN((double)(bufW - 1), MAX(0.0, bx * (double)(bufW - 1)));
+                size_t py = (size_t)MIN((double)(bufH - 1), MAX(0.0, by * (double)(bufH - 1)));
+                uint8_t luma = 0;
+                if (isBGRA && !planar && (px * 4 + 3) < bpr) {
+                    const uint8_t *p = base + py * bpr + px * 4;
+                    luma = (uint8_t)((p[2] * 77 + p[1] * 150 + p[0] * 29) >> 8);
+                } else if (px < bpr) {
+                    luma = base[py * bpr + px];
+                }
+                rowSamples[sampleIdx++] = luma;
+            }
+        }
+
+        // Check bottom-most row AND combined 3-row strip so even a thin 3-5px black bar is caught!
+        BOOL bottomRowBlack = LGFAnalyzeLumaRowIsBlack(&rowSamples[(kRows - 1) * kCols], kCols, isVideoRangeYUV);
+        BOOL stripBlack = LGFAnalyzeLumaRowIsBlack(rowSamples, sampleIdx, isVideoRangeYUV);
+        result = (bottomRowBlack || stripBlack);
+    }
+
+    gCVUnlock(pb, 1);
+    return result;
+}
+
+static BOOL LGFSampleUIImageBottomIsBlack(UIImage *img, CGFloat normYStart, CGFloat normYEnd) {
+    if (!img || !img.CGImage) return NO;
+    CGImageRef cg = img.CGImage;
+    size_t imgW = CGImageGetWidth(cg);
+    size_t imgH = CGImageGetHeight(cg);
+    if (imgW < 16 || imgH < 16) return NO;
+
+    CGFloat y0 = MAX(0.0, MIN(0.995, normYStart));
+    CGFloat y1 = MAX(y0 + 0.004, MIN(1.0, normYEnd));
+    size_t cropY = (size_t)(y0 * (double)imgH);
+    size_t cropH = MAX((size_t)2, (size_t)((y1 - y0) * (double)imgH));
+    if (cropY + cropH > imgH) cropH = imgH - cropY;
+    if (cropH == 0) return NO;
+
+    size_t cropX = (size_t)(0.10 * (double)imgW);
+    size_t cropW = MAX((size_t)8, (size_t)(0.80 * (double)imgW));
+    if (cropX + cropW > imgW) cropW = imgW - cropX;
+
+    CGRect cropRect = CGRectMake((CGFloat)cropX, (CGFloat)cropY, (CGFloat)cropW, (CGFloat)cropH);
+    CGImageRef subImg = CGImageCreateWithImageInRect(cg, cropRect);
+    if (!subImg) return NO;
+
+    const size_t sw = 24;
+    const size_t sh = 3;
+    uint8_t buf[sw * sh];
+    memset(buf, 0, sizeof(buf));
+
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceGray();
+    CGContextRef ctx = CGBitmapContextCreate(buf, sw, sh, 8, sw, cs, kCGImageAlphaNone);
+    CGColorSpaceRelease(cs);
+
+    BOOL isBlack = NO;
+    if (ctx) {
+        CGContextSetInterpolationQuality(ctx, kCGInterpolationLow);
+        CGContextDrawImage(ctx, CGRectMake(0, 0, sw, sh), subImg);
+        CGContextRelease(ctx);
+        BOOL bottomRow = LGFAnalyzeLumaRowIsBlack(&buf[(sh - 1) * sw], (NSInteger)sw, NO);
+        BOOL allRows = LGFAnalyzeLumaRowIsBlack(buf, (NSInteger)(sw * sh), NO);
+        isBlack = (bottomRow || allRows);
+    }
+    CGImageRelease(subImg);
+    return isBlack;
 }
 
 // ============================================================================
-// Matte Edge Blur + Compact-on-Scroll TabBar Manager
+// Per-Cell Bottom Blur Overlay (Completely Decoupled From Hotbar)
 // ============================================================================
 
-@interface LGFEdgeBlurManager : NSObject
+@interface LGFCellBlurOverlay : NSObject
 
-@property (nonatomic, strong) UIView *outerHost;
+@property (nonatomic, weak) UIView *player;
+@property (nonatomic, weak) UIView *hostCell;
+@property (nonatomic, weak) UIView *currentPortalSource;
+
+@property (nonatomic, strong) UIView *hostView;
 @property (nonatomic, strong) CAGradientLayer *outerMask;
 @property (nonatomic, strong) UIView *blurContainer;
 @property (nonatomic, strong) UIView *realClip;
@@ -828,97 +1081,72 @@ static CGFloat LGFActualVideoBottomY(UIView *player, UIWindow *win) {
 @property (nonatomic, strong) UIVisualEffectView *fallbackBlurView;
 @property (nonatomic, strong) UIView *matteVeilView;
 @property (nonatomic, strong) CAGradientLayer *matteVeilLayer;
-@property (nonatomic, strong) CADisplayLink *displayLink;
 
-@property (nonatomic, weak) UIView *cachedTabBar;
-@property (nonatomic, weak) UIScrollView *cachedFeedScrollView;
-@property (nonatomic, weak) UIView *currentPortalSource;
-@property (nonatomic, weak) UIView *lastHiddenTabBar;
-@property (nonatomic, weak) UIView *lastLaidOutPlayer;
-@property (nonatomic, assign) CGRect lastPlayerRect;
-@property (nonatomic, assign) CGFloat lastEdge;
-@property (nonatomic, assign) CGFloat lastVideoBottomY;
-@property (nonatomic, assign) CGSize lastWinSize;
+// Pixel-sampling state
+@property (nonatomic, assign) BOOL pixelBottomIsBlack;
+@property (nonatomic, assign) BOOL hasValidPixelSample;
+@property (nonatomic, assign) CFTimeInterval lastPixelSampleTime;
+@property (nonatomic, assign) NSInteger pixelSampleMisses;
+@property (nonatomic, weak) UIView *lastSampledTTPlayer;
+@property (nonatomic, weak) id lastSampledPlayerController;
+@property (nonatomic, weak) UIImage *lastSampledImage;
+@property (nonatomic, assign) CGSize lastVideoSize;
+
+// Layout cache & comment-raised preservation
 @property (nonatomic, assign) BOOL lastLayoutApplied;
 @property (nonatomic, assign) BOOL lastHiddenForBlackBottom;
-@property (nonatomic, strong) NSHashTable<UIView *> *hiddenBgViews;
-@property (nonatomic, strong) NSHashTable<UIView *> *clearedBgColorViews;
-@property (nonatomic, assign) CFTimeInterval lastTreeSearchTime;
-@property (nonatomic, assign) CFTimeInterval lastBgHideTime;
+@property (nonatomic, assign) BOOL lastFullScreenBlackBottom;
+@property (nonatomic, assign) CGFloat lastFullScreenSeamInParent;
+@property (nonatomic, assign) CGRect lastFullScreenHostFrame;
+@property (nonatomic, assign) CGRect lastHostFrame;
+@property (nonatomic, assign) CGRect lastPlayerFrameInParent;
+@property (nonatomic, assign) CGFloat lastSeamInParent;
+@property (nonatomic, assign) CGFloat lastCellWinY;
+@property (nonatomic, assign) BOOL hasLastCellWinY;
+@property (nonatomic, assign) CFTimeInterval lastUnclipCheckTime;
 
-// Compact hotbar on scroll
-@property (nonatomic, assign) BOOL isCompactMode;
-@property (nonatomic, assign) CGFloat lastFeedOffsetY;
-@property (nonatomic, assign) CGFloat scrollAccumDelta;
-@property (nonatomic, assign) CFTimeInterval compactAnimEndTime;
-
-+ (instancetype)shared;
-- (void)start;
-- (void)noteTabBarSeen:(UIView *)tabBar;
-- (void)syncNowForTabBar:(UIView *)tabBar;
-- (void)hideTikTokTabBarBackgrounds:(UIView *)tabBar;
-- (void)recordNormalTabBarGeometry:(UIView *)tabBar;
-- (void)setTabBarCompact:(BOOL)compact tabBar:(UIView *)tabBar animated:(BOOL)animated forceReapply:(BOOL)forceReapply;
-- (void)onCompactSettingChanged;
+- (instancetype)initWithPlayer:(UIView *)player;
+- (void)ensurePortalsForPlayer:(UIView *)player forceRebind:(BOOL)forceRebind;
+- (void)resetForReuse;
+- (void)detachViews;
 
 @end
 
-@implementation LGFEdgeBlurManager
+@implementation LGFCellBlurOverlay
 
-+ (instancetype)shared {
-    static LGFEdgeBlurManager *inst = nil;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        inst = [LGFEdgeBlurManager new];
-    });
-    return inst;
-}
-
-- (instancetype)init {
+- (instancetype)initWithPlayer:(UIView *)player {
     self = [super init];
     if (self) {
-        LGFInitCachedClasses();
-        _hiddenBgViews = [NSHashTable weakObjectsHashTable];
-        _clearedBgColorViews = [NSHashTable weakObjectsHashTable];
-        _lastTreeSearchTime = 0;
-        _lastBgHideTime = 0;
-        _lastPlayerRect = CGRectZero;
-        _lastEdge = 0.0;
-        _lastVideoBottomY = 0.0;
-        _lastWinSize = CGSizeZero;
-        _lastLayoutApplied = NO;
-        _lastHiddenForBlackBottom = NO;
-        _isCompactMode = NO;
-        _lastFeedOffsetY = 0.0;
-        _scrollAccumDelta = 0.0;
-        _compactAnimEndTime = 0.0;
+        _player = player;
+        _hostView = [[UIView alloc] initWithFrame:CGRectZero];
+        _hostView.clipsToBounds = YES;
+        _hostView.userInteractionEnabled = NO;
+        _hostView.backgroundColor = [UIColor clearColor];
+        _hostView.hidden = YES;
 
-        _outerHost = [[UIView alloc] initWithFrame:CGRectZero];
-        _outerHost.clipsToBounds = YES;
-        _outerHost.userInteractionEnabled = NO;
-        _outerHost.backgroundColor = [UIColor clearColor];
-        _outerHost.hidden = YES;
-
+        // 9-stop cubic smoothstep mask: captions/music stay razor-sharp, seam melts invisibly
         _outerMask = [CAGradientLayer layer];
         _outerMask.colors = @[
             (id)[UIColor colorWithWhite:0.0 alpha:0.00].CGColor,
-            (id)[UIColor colorWithWhite:0.0 alpha:0.02].CGColor,
-            (id)[UIColor colorWithWhite:0.0 alpha:0.08].CGColor,
-            (id)[UIColor colorWithWhite:0.0 alpha:0.24].CGColor,
-            (id)[UIColor colorWithWhite:0.0 alpha:0.54].CGColor,
-            (id)[UIColor colorWithWhite:0.0 alpha:0.85].CGColor,
+            (id)[UIColor colorWithWhite:0.0 alpha:0.01].CGColor,
+            (id)[UIColor colorWithWhite:0.0 alpha:0.04].CGColor,
+            (id)[UIColor colorWithWhite:0.0 alpha:0.12].CGColor,
+            (id)[UIColor colorWithWhite:0.0 alpha:0.28].CGColor,
+            (id)[UIColor colorWithWhite:0.0 alpha:0.52].CGColor,
+            (id)[UIColor colorWithWhite:0.0 alpha:0.78].CGColor,
+            (id)[UIColor colorWithWhite:0.0 alpha:0.94].CGColor,
             (id)[UIColor colorWithWhite:0.0 alpha:1.00].CGColor,
             (id)[UIColor colorWithWhite:0.0 alpha:1.00].CGColor
         ];
         _outerMask.startPoint = CGPointMake(0.5, 0.0);
         _outerMask.endPoint = CGPointMake(0.5, 1.0);
-        _outerHost.layer.mask = _outerMask;
+        _hostView.layer.mask = _outerMask;
 
         _blurContainer = [[UIView alloc] initWithFrame:CGRectZero];
         _blurContainer.clipsToBounds = YES;
         _blurContainer.userInteractionEnabled = NO;
         _blurContainer.backgroundColor = [UIColor clearColor];
-        [_outerHost addSubview:_blurContainer];
+        [_hostView addSubview:_blurContainer];
 
         _realClip = [[UIView alloc] initWithFrame:CGRectZero];
         _realClip.clipsToBounds = YES;
@@ -936,7 +1164,7 @@ static CGFloat LGFActualVideoBottomY(UIView *player, UIWindow *win) {
             SEL sel = NSSelectorFromString(@"filterWithType:");
             id filter = ((id (*)(Class, SEL, NSString *))objc_msgSend)(gClsCAFilter, sel, @"gaussianBlur");
             if (filter) {
-                [filter setValue:@34 forKey:@"inputRadius"];
+                [filter setValue:@36 forKey:@"inputRadius"];
                 [filter setValue:@YES forKey:@"inputNormalizeEdges"];
                 @try {
                     [filter setValue:@"low" forKey:@"inputQuality"];
@@ -949,59 +1177,26 @@ static CGFloat LGFActualVideoBottomY(UIView *player, UIWindow *win) {
             UIBlurEffect *fx = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterialDark];
             _fallbackBlurView = [[UIVisualEffectView alloc] initWithEffect:fx];
             _fallbackBlurView.userInteractionEnabled = NO;
-            [_outerHost addSubview:_fallbackBlurView];
+            [_hostView addSubview:_fallbackBlurView];
         }
 
+        // Matte veil starts cleanly at alpha 0.00 so there is zero dark line at the top edge
         _matteVeilView = [[UIView alloc] initWithFrame:CGRectZero];
         _matteVeilView.userInteractionEnabled = NO;
         _matteVeilView.backgroundColor = [UIColor clearColor];
         _matteVeilLayer = [CAGradientLayer layer];
         _matteVeilLayer.colors = @[
             (id)[UIColor colorWithRed:0.04 green:0.04 blue:0.05 alpha:0.00].CGColor,
-            (id)[UIColor colorWithRed:0.04 green:0.04 blue:0.05 alpha:0.14].CGColor,
-            (id)[UIColor colorWithRed:0.04 green:0.04 blue:0.05 alpha:0.34].CGColor,
-            (id)[UIColor colorWithRed:0.03 green:0.03 blue:0.04 alpha:0.52].CGColor
+            (id)[UIColor colorWithRed:0.04 green:0.04 blue:0.05 alpha:0.12].CGColor,
+            (id)[UIColor colorWithRed:0.04 green:0.04 blue:0.05 alpha:0.30].CGColor,
+            (id)[UIColor colorWithRed:0.03 green:0.03 blue:0.04 alpha:0.48].CGColor
         ];
         _matteVeilLayer.startPoint = CGPointMake(0.5, 0.0);
         _matteVeilLayer.endPoint = CGPointMake(0.5, 1.0);
         [_matteVeilView.layer addSublayer:_matteVeilLayer];
-        [_outerHost addSubview:_matteVeilView];
-
-        NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
-        [nc addObserver:self selector:@selector(onResignActive:) name:UIApplicationWillResignActiveNotification object:nil];
-        [nc addObserver:self selector:@selector(onResignActive:) name:UIApplicationDidEnterBackgroundNotification object:nil];
-        [nc addObserver:self selector:@selector(onBecomeActive:) name:UIApplicationDidBecomeActiveNotification object:nil];
+        [_hostView addSubview:_matteVeilView];
     }
     return self;
-}
-
-- (void)onResignActive:(NSNotification *)note {
-    if (self.displayLink) {
-        self.displayLink.paused = YES;
-    }
-}
-
-- (void)onBecomeActive:(NSNotification *)note {
-    if (self.displayLink) {
-        self.displayLink.paused = NO;
-    }
-}
-
-- (void)start {
-    if (_displayLink) return;
-    _displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(tick)];
-    if (@available(iOS 15.0, *)) {
-        _displayLink.preferredFrameRateRange = CAFrameRateRangeMake(30, 60, 60);
-    } else {
-        _displayLink.preferredFramesPerSecond = 60;
-    }
-    _displayLink.paused = ([UIApplication sharedApplication].applicationState != UIApplicationStateActive);
-    [_displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
-}
-
-- (void)noteTabBarSeen:(UIView *)tabBar {
-    if (!tabBar) return;
-    self.cachedTabBar = tabBar;
 }
 
 - (void)configurePortalObject:(id)obj {
@@ -1021,7 +1216,8 @@ static CGFloat LGFActualVideoBottomY(UIView *player, UIWindow *win) {
 }
 
 - (void)ensurePortalsForPlayer:(UIView *)player forceRebind:(BOOL)forceRebind {
-    if (!player) return;
+    if (!player || !player.window) return;
+    if ([self.hostView isDescendantOfView:player] || [player isDescendantOfView:self.hostView]) return;
 
     if (gClsUIPortalView) {
         if (!self.portalTop) {
@@ -1045,11 +1241,15 @@ static CGFloat LGFActualVideoBottomY(UIView *player, UIWindow *win) {
         if (forceRebind || self.currentPortalSource != player) {
             SEL setSrcSel = NSSelectorFromString(@"setSourceView:");
             if (self.portalTop && [self.portalTop respondsToSelector:setSrcSel]) {
-                ((void (*)(id, SEL, UIView *))objc_msgSend)(self.portalTop, setSrcSel, nil);
+                if (forceRebind && self.currentPortalSource == player) {
+                    ((void (*)(id, SEL, UIView *))objc_msgSend)(self.portalTop, setSrcSel, nil);
+                }
                 ((void (*)(id, SEL, UIView *))objc_msgSend)(self.portalTop, setSrcSel, player);
             }
             if (self.portalBottom && [self.portalBottom respondsToSelector:setSrcSel]) {
-                ((void (*)(id, SEL, UIView *))objc_msgSend)(self.portalBottom, setSrcSel, nil);
+                if (forceRebind && self.currentPortalSource == player) {
+                    ((void (*)(id, SEL, UIView *))objc_msgSend)(self.portalBottom, setSrcSel, nil);
+                }
                 ((void (*)(id, SEL, UIView *))objc_msgSend)(self.portalBottom, setSrcSel, player);
             }
             self.currentPortalSource = player;
@@ -1074,11 +1274,15 @@ static CGFloat LGFActualVideoBottomY(UIView *player, UIWindow *win) {
         if (forceRebind || self.currentPortalSource != player) {
             @try {
                 if (self.portalTopLayer) {
-                    [self.portalTopLayer setValue:nil forKey:@"sourceLayer"];
+                    if (forceRebind && self.currentPortalSource == player) {
+                        [self.portalTopLayer setValue:nil forKey:@"sourceLayer"];
+                    }
                     [self.portalTopLayer setValue:player.layer forKey:@"sourceLayer"];
                 }
                 if (self.portalBottomLayer) {
-                    [self.portalBottomLayer setValue:nil forKey:@"sourceLayer"];
+                    if (forceRebind && self.currentPortalSource == player) {
+                        [self.portalBottomLayer setValue:nil forKey:@"sourceLayer"];
+                    }
                     [self.portalBottomLayer setValue:player.layer forKey:@"sourceLayer"];
                 }
             } @catch (__unused NSException *e) {}
@@ -1087,63 +1291,262 @@ static CGFloat LGFActualVideoBottomY(UIView *player, UIWindow *win) {
     }
 }
 
-- (BOOL)isProtectedTabGlassClass:(NSString *)cls {
-    return ([cls containsString:@"Glass"] ||
-            [cls containsString:@"Pill"] ||
-            [cls containsString:@"Selection"] ||
-            [cls containsString:@"Button"] ||
-            [cls containsString:@"Content"] ||
-            [cls containsString:@"GTok"]);
+- (void)resetForReuse {
+    self.pixelBottomIsBlack = NO;
+    self.hasValidPixelSample = NO;
+    self.lastPixelSampleTime = 0.0;
+    self.pixelSampleMisses = 0;
+    self.lastSampledTTPlayer = nil;
+    self.lastSampledPlayerController = nil;
+    self.lastSampledImage = nil;
+    self.lastVideoSize = CGSizeZero;
+    self.lastLayoutApplied = NO;
+    self.lastHiddenForBlackBottom = NO;
+    self.lastFullScreenBlackBottom = NO;
+    self.lastFullScreenHostFrame = CGRectZero;
+    self.lastFullScreenSeamInParent = 0.0;
+    self.currentPortalSource = nil;
+    self.hasLastCellWinY = NO;
+}
+
+- (void)detachViews {
+    self.currentPortalSource = nil;
+    self.lastLayoutApplied = NO;
+    if (self.portalTop) {
+        SEL setSrcSel = NSSelectorFromString(@"setSourceView:");
+        if ([self.portalTop respondsToSelector:setSrcSel]) {
+            ((void (*)(id, SEL, UIView *))objc_msgSend)(self.portalTop, setSrcSel, nil);
+        }
+    }
+    if (self.portalBottom) {
+        SEL setSrcSel = NSSelectorFromString(@"setSourceView:");
+        if ([self.portalBottom respondsToSelector:setSrcSel]) {
+            ((void (*)(id, SEL, UIView *))objc_msgSend)(self.portalBottom, setSrcSel, nil);
+        }
+    }
+    if (self.portalTopLayer) {
+        @try { [self.portalTopLayer setValue:nil forKey:@"sourceLayer"]; } @catch (__unused NSException *e) {}
+    }
+    if (self.portalBottomLayer) {
+        @try { [self.portalBottomLayer setValue:nil forKey:@"sourceLayer"]; } @catch (__unused NSException *e) {}
+    }
+    if (self.hostView.superview) {
+        [self.hostView removeFromSuperview];
+    }
+}
+
+- (void)dealloc {
+    UIView *host = _hostView;
+    UIView *pTop = _portalTop;
+    UIView *pBot = _portalBottom;
+    CALayer *pTopL = _portalTopLayer;
+    CALayer *pBotL = _portalBottomLayer;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        SEL setSrcSel = NSSelectorFromString(@"setSourceView:");
+        if (pTop && [pTop respondsToSelector:setSrcSel]) {
+            ((void (*)(id, SEL, UIView *))objc_msgSend)(pTop, setSrcSel, nil);
+        }
+        if (pBot && [pBot respondsToSelector:setSrcSel]) {
+            ((void (*)(id, SEL, UIView *))objc_msgSend)(pBot, setSrcSel, nil);
+        }
+        if (pTopL) { @try { [pTopL setValue:nil forKey:@"sourceLayer"]; } @catch (__unused NSException *e) {} }
+        if (pBotL) { @try { [pBotL setValue:nil forKey:@"sourceLayer"]; } @catch (__unused NSException *e) {} }
+        if (host.superview) {
+            [host removeFromSuperview];
+        }
+    });
+}
+
+@end
+
+// ============================================================================
+// Main Manager: Per-Cell Blur Sync + Permanent TabBar Chrome Cleanup
+// ============================================================================
+
+@interface LGFEdgeBlurManager : NSObject
+
+@property (nonatomic, strong) CADisplayLink *displayLink;
+@property (nonatomic, weak) UIView *cachedTabBar;
+@property (nonatomic, assign) CFTimeInterval lastTreeScanTime;
+@property (nonatomic, assign) CFTimeInterval lastBgHideTime;
+@property (nonatomic, assign) CFTimeInterval lastHighFpsUntil;
+@property (nonatomic, assign) CFTimeInterval lastScrollMotionTime;
+@property (nonatomic, assign) CFTimeInterval lastCleanupTime;
+@property (nonatomic, assign) float currentPreferredFps;
+
++ (instancetype)shared;
+- (void)start;
+- (void)noteTabBarSeen:(UIView *)tabBar;
+- (void)invalidateAllLayouts;
+- (void)hideTikTokTabBarBackgrounds:(UIView *)tabBar;
+- (void)syncNowForTabBar:(UIView *)tabBar;
+- (void)boostFpsForSeconds:(CFTimeInterval)seconds;
+
+@end
+
+@implementation LGFEdgeBlurManager
+
++ (instancetype)shared {
+    static LGFEdgeBlurManager *inst = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        inst = [LGFEdgeBlurManager new];
+    });
+    return inst;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        LGFInitCachedClasses();
+        _lastTreeScanTime = 0.0;
+        _lastBgHideTime = 0.0;
+        _lastHighFpsUntil = 0.0;
+        _lastScrollMotionTime = 0.0;
+        _lastCleanupTime = 0.0;
+        _currentPreferredFps = 0.0f;
+    }
+    return self;
+}
+
+- (void)start {
+    if (_displayLink) return;
+    _displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(tick)];
+    [self setDisplayLinkPreferredFps:60.0f];
+    _displayLink.paused = ([UIApplication sharedApplication].applicationState != UIApplicationStateActive);
+    [_displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+}
+
+- (void)setDisplayLinkPreferredFps:(float)fps {
+    if (!_displayLink) return;
+    if (fabsf(_currentPreferredFps - fps) < 1.0f) return;
+    _currentPreferredFps = fps;
+    if (@available(iOS 15.0, *)) {
+        float minFps = (fps >= 50.0f) ? 30.0f : 15.0f;
+        _displayLink.preferredFrameRateRange = CAFrameRateRangeMake(minFps, fps, fps);
+    } else {
+        _displayLink.preferredFramesPerSecond = (NSInteger)fps;
+    }
+}
+
+- (void)boostFpsForSeconds:(CFTimeInterval)seconds {
+    CFTimeInterval target = CACurrentMediaTime() + seconds;
+    if (target > self.lastHighFpsUntil) {
+        self.lastHighFpsUntil = target;
+    }
+    [self setDisplayLinkPreferredFps:60.0f];
+}
+
+- (void)noteTabBarSeen:(UIView *)tabBar {
+    if (!tabBar) return;
+    self.cachedTabBar = tabBar;
+    [gAllTabBars addObject:tabBar];
+}
+
+- (void)invalidateAllLayouts {
+    for (UIView *player in gAllPlayers.allObjects) {
+        LGFCellBlurOverlay *ov = [gOverlayByPlayer objectForKey:player];
+        if (ov) {
+            ov.lastLayoutApplied = NO;
+            ov.currentPortalSource = nil;
+        }
+    }
+}
+
+- (void)cleanupStaleOverlaysInWindow:(UIWindow *)win {
+    NSArray *keys = gOverlayByPlayer.keyEnumerator.allObjects;
+    for (UIView *player in keys) {
+        if (!player.window || !player.superview || (win && player.window != win)) {
+            LGFCellBlurOverlay *ov = [gOverlayByPlayer objectForKey:player];
+            if (ov) {
+                [ov detachViews];
+            }
+            [gOverlayByPlayer removeObjectForKey:player];
+        }
+    }
 }
 
 - (void)hideTikTokTabBarBackgrounds:(UIView *)tabBar {
     if (!tabBar) return;
 
-    [self saveAndClearBackgroundColor:tabBar];
+    // Permanently suppress TikTok's dark tabBar background, blur, separator, and gradient views
+    // so black bars never reappear when opening/closing Comments, Settings, Profile, or other menus.
+    if (tabBar.backgroundColor && CGColorGetAlpha(tabBar.backgroundColor.CGColor) > 0.01) {
+        tabBar.backgroundColor = [UIColor clearColor];
+    }
 
-    UIView *glassView = LGFFindLiquidGlassChromeView(tabBar);
-    UIView *pillView = LGFFindSelectionPillView(tabBar, glassView);
+    SEL topSepSel = NSSelectorFromString(@"setTabBarTopSeparatorHidden:animated:");
+    if ([tabBar respondsToSelector:topSepSel]) {
+        ((void (*)(id, SEL, BOOL, BOOL))objc_msgSend)(tabBar, topSepSel, YES, NO);
+    }
 
-    CGFloat tbW = tabBar.bounds.size.width;
-    CGFloat tbH = tabBar.bounds.size.height;
-
-    for (UIView *sub in tabBar.subviews) {
-        if (sub == glassView || sub == pillView) continue;
-        if ([sub isKindOfClass:[UIVisualEffectView class]]) continue;
-        NSString *cls = NSStringFromClass([sub class]);
-        if ([self isProtectedTabGlassClass:cls]) continue;
-        if (sub.frame.size.width >= tbW * 0.85 && sub.frame.size.height >= tbH * 0.55) {
-            [self saveAndClearBackgroundColor:sub];
+    NSArray<NSString *> *bgViewSelectors = @[@"bgView", @"backgroundView", @"separatorLine", @"gradientView", @"blurView"];
+    for (NSString *selName in bgViewSelectors) {
+        SEL s = NSSelectorFromString(selName);
+        if ([tabBar respondsToSelector:s]) {
+            id obj = ((id (*)(id, SEL))objc_msgSend)(tabBar, s);
+            if ([obj isKindOfClass:[UIView class]]) {
+                UIView *bv = (UIView *)obj;
+                if (!LGFIsProtectedTabGlassView(bv) && ![bv isKindOfClass:[UIVisualEffectView class]]) {
+                    if (!bv.hidden) bv.hidden = YES;
+                    if (bv.alpha > 0.0) bv.alpha = 0.0;
+                }
+            }
         }
     }
 
+    UIView *ivarBg = LGFReadSwiftSubviewIvar(tabBar, "$__lazy_storage_$_bgView");
+    if (ivarBg && !LGFIsProtectedTabGlassView(ivarBg)) {
+        ivarBg.hidden = YES;
+        ivarBg.alpha = 0.0;
+    }
+    UIView *ivarSep = LGFReadSwiftSubviewIvar(tabBar, "$__lazy_storage_$_separatorLine");
+    if (ivarSep && !LGFIsProtectedTabGlassView(ivarSep)) {
+        ivarSep.hidden = YES;
+        ivarSep.alpha = 0.0;
+    }
+
+    UIView *glassView = LGFFindLiquidGlassChromeView(tabBar);
+    UIView *pillView = LGFFindSelectionPillView(tabBar, glassView);
+    CGFloat tbW = tabBar.bounds.size.width;
+    CGFloat tbH = tabBar.bounds.size.height;
+
     NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithArray:tabBar.subviews];
     NSInteger guard = 0;
-    while (stack.count > 0 && guard < 150) {
+    while (stack.count > 0 && guard < 140) {
         UIView *v = stack.lastObject;
         [stack removeLastObject];
         guard++;
 
         if (v == glassView || v == pillView) continue;
-
         if ([v isKindOfClass:[UIVisualEffectView class]]) {
             for (UIView *child in v.subviews) [stack addObject:child];
             continue;
         }
 
         NSString *cls = NSStringFromClass([v class]);
-        BOOL isProtected = [self isProtectedTabGlassClass:cls];
+        BOOL isProtected = LGFIsProtectedTabGlassView(v);
         BOOL isBgClass = !isProtected && (
-            ([cls rangeOfString:@"TabBarBackgroundView"].location != NSNotFound) ||
+            ([cls rangeOfString:@"TabBarBackground"].location != NSNotFound) ||
             (gClsTTKTabBarBlurView && [v isKindOfClass:gClsTTKTabBarBlurView]) ||
-            [cls isEqualToString:@"TTKTabBarBlurView"]
+            [cls isEqualToString:@"TTKTabBarBlurView"] ||
+            [cls containsString:@"Separator"] ||
+            [cls containsString:@"GradientView"]
         );
-        BOOL isHairline = (!isProtected && v.frame.size.height > 0.0 && v.frame.size.height <= 2.5 && v.frame.size.width >= tbW * 0.8);
+        BOOL isHairline = (!isProtected && v.frame.size.height > 0.0 && v.frame.size.height <= 2.5 && v.frame.size.width >= tbW * 0.75);
 
         if (isBgClass || isHairline) {
             if (!v.hidden) v.hidden = YES;
-            [self.hiddenBgViews addObject:v];
+            if (v.alpha > 0.0) v.alpha = 0.0;
+        } else if (!isProtected && v.frame.size.width >= tbW * 0.80 && v.frame.size.height >= tbH * 0.50 && v.backgroundColor) {
+            CGFloat r = 0, g = 0, b = 0, a = 0;
+            if ([v.backgroundColor getRed:&r green:&g blue:&b alpha:&a]) {
+                if (a > 0.05 && r < 0.12 && g < 0.12 && b < 0.12) {
+                    v.backgroundColor = [UIColor clearColor];
+                }
+            }
         }
+
         for (UIView *child in v.subviews) {
             [stack addObject:child];
         }
@@ -1152,176 +1555,17 @@ static CGFloat LGFActualVideoBottomY(UIView *player, UIWindow *win) {
     UIView *parent = tabBar.superview;
     if (parent) {
         for (UIView *sib in parent.subviews) {
-            if (sib == tabBar || sib == self.outerHost || sib == glassView || sib == pillView ||
-                [sib isKindOfClass:[UIVisualEffectView class]]) continue;
+            if (sib == tabBar || sib == glassView || sib == pillView || [sib isKindOfClass:[UIVisualEffectView class]]) continue;
+            if (LGFIsProtectedTabGlassView(sib)) continue;
             NSString *cls = NSStringFromClass([sib class]);
-            if ([self isProtectedTabGlassClass:cls]) continue;
-            BOOL isBgClass = ([cls rangeOfString:@"TabBarBackgroundView"].location != NSNotFound) ||
-                             (gClsTTKTabBarBlurView && [sib isKindOfClass:gClsTTKTabBarBlurView]) ||
-                             [cls isEqualToString:@"TTKTabBarBlurView"];
-            if (isBgClass) {
+            if ([cls rangeOfString:@"TabBarBackground"].location != NSNotFound ||
+                (gClsTTKTabBarBlurView && [sib isKindOfClass:gClsTTKTabBarBlurView]) ||
+                [cls isEqualToString:@"TTKTabBarBlurView"]) {
                 if (!sib.hidden) sib.hidden = YES;
-                [self.hiddenBgViews addObject:sib];
+                if (sib.alpha > 0.0) sib.alpha = 0.0;
             }
         }
     }
-}
-
-- (void)saveAndClearBackgroundColor:(UIView *)view {
-    UIColor *bg = view.backgroundColor;
-    if (!bg) return;
-    CGFloat r = 0, g = 0, b = 0, a = 0;
-    if ([bg getRed:&r green:&g blue:&b alpha:&a]) {
-        if (a > 0.05 && r < 0.12 && g < 0.12 && b < 0.12) {
-            if (!objc_getAssociatedObject(view, kOrigBgColorKey)) {
-                objc_setAssociatedObject(view, kOrigBgColorKey, bg, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            }
-            view.backgroundColor = [UIColor clearColor];
-            [self.clearedBgColorViews addObject:view];
-        }
-    }
-}
-
-- (void)restoreHiddenBackgroundsAndHideOverlays {
-    self.lastLaidOutPlayer = nil;
-    self.currentPortalSource = nil;
-    self.lastBgHideTime = 0.0;
-    self.lastHiddenTabBar = nil;
-    self.lastLayoutApplied = NO;
-    self.lastHiddenForBlackBottom = NO;
-    self.scrollAccumDelta = 0.0;
-
-    if (!self.outerHost.hidden) self.outerHost.hidden = YES;
-    self.outerHost.alpha = 0.0;
-
-    for (UIView *v in self.hiddenBgViews.allObjects) {
-        v.hidden = NO;
-    }
-    [self.hiddenBgViews removeAllObjects];
-
-    for (UIView *v in self.clearedBgColorViews.allObjects) {
-        UIColor *orig = objc_getAssociatedObject(v, kOrigBgColorKey);
-        if (orig) {
-            v.backgroundColor = orig;
-            objc_setAssociatedObject(v, kOrigBgColorKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        }
-    }
-    [self.clearedBgColorViews removeAllObjects];
-
-    if (self.isCompactMode && self.cachedTabBar) {
-        [self setTabBarCompact:NO tabBar:self.cachedTabBar animated:YES forceReapply:NO];
-    }
-}
-
-- (UIScrollView *)findAncestorScrollViewForPlayer:(UIView *)player inWindow:(UIWindow *)win {
-    CGFloat winH = win.bounds.size.height;
-    CGFloat winW = win.bounds.size.width;
-    UIScrollView *bestFallback = nil;
-    UIView *cur = player.superview;
-    while (cur && cur != win) {
-        if ([cur isKindOfClass:[UIScrollView class]] && cur.bounds.size.height > winH * 0.5) {
-            UIScrollView *sv = (UIScrollView *)cur;
-            NSString *cls = NSStringFromClass([sv class]);
-            if ([cls containsString:@"Horizontal"]) {
-                cur = cur.superview;
-                continue;
-            }
-            BOOL looksHorizontalOnly = (sv.contentSize.width > sv.bounds.size.width + 10.0 &&
-                                        sv.contentSize.height <= sv.bounds.size.height + 10.0 &&
-                                        sv.bounds.size.width >= winW * 0.8);
-            if (looksHorizontalOnly) {
-                cur = cur.superview;
-                continue;
-            }
-            if ([sv isKindOfClass:[UITableView class]] ||
-                [cls containsString:@"FeedTable"] ||
-                ([cls containsString:@"Feed"] && ![cls containsString:@"Container"])) {
-                return sv;
-            }
-            if (!bestFallback) {
-                bestFallback = sv;
-            }
-        }
-        cur = cur.superview;
-    }
-    return bestFallback;
-}
-
-- (UIView *)selectBestPlayerFromCandidates:(NSArray<UIView *> *)candidates inWindow:(UIWindow *)win edge:(CGFloat)edge {
-    if (candidates.count == 0) return nil;
-    CGFloat winW = win.bounds.size.width;
-    CGFloat winH = win.bounds.size.height;
-    CGPoint probePt = CGPointMake(winW * 0.5, edge - 2.0);
-
-    UIView *bestCovering = nil;
-    CGFloat bestCoveringOriginY = -CGFLOAT_MAX;
-
-    UIView *bestIntersecting = nil;
-    CGFloat bestIntersectDist = CGFLOAT_MAX;
-
-    UIView *closestOverall = nil;
-    CGFloat bestOverallDist = CGFLOAT_MAX;
-
-    for (UIView *v in candidates) {
-        CGRect r = [v convertRect:v.bounds toView:win];
-        if (CGRectContainsPoint(r, probePt) && r.origin.y <= edge) {
-            if (!bestCovering || r.origin.y > bestCoveringOriginY) {
-                bestCovering = v;
-                bestCoveringOriginY = r.origin.y;
-            }
-        }
-
-        CGFloat dist = fabs(CGRectGetMaxY(r) - edge);
-        if (CGRectGetMaxY(r) >= edge - 60.0 && r.origin.y <= winH) {
-            if (dist < bestIntersectDist) {
-                bestIntersectDist = dist;
-                bestIntersecting = v;
-            }
-        }
-        if (dist < bestOverallDist) {
-            bestOverallDist = dist;
-            closestOverall = v;
-        }
-    }
-
-    return bestCovering ?: (bestIntersecting ?: closestOverall);
-}
-
-- (UIView *)pickActivePlayerInWindow:(UIWindow *)win {
-    CGFloat winW = win.bounds.size.width;
-    CGFloat winH = win.bounds.size.height;
-    CGFloat edge = (gSettledEdge > 100.0) ? gSettledEdge : (winH - 84.0);
-    CGRect searchBounds = CGRectMake(0.0, 0.0, winW, winH + 100.0);
-
-    NSMutableArray<UIView *> *containerCandidates = [NSMutableArray array];
-    NSMutableArray<UIView *> *fallbackCandidates = [NSMutableArray array];
-
-    for (UIView *v in gAllPlayers.allObjects) {
-        if (v.window != win || v.hidden || v.alpha < 0.05) continue;
-        CGRect r = [v convertRect:v.bounds toView:win];
-        if (r.size.height <= winH * 0.20 || !CGRectIntersectsRect(r, searchBounds)) continue;
-
-        if (gClsTTKFeedPlayerContainer && [v isKindOfClass:gClsTTKFeedPlayerContainer]) {
-            [containerCandidates addObject:v];
-        } else if (gClsAWEVideoPlayerView && [v isKindOfClass:gClsAWEVideoPlayerView]) {
-            [fallbackCandidates addObject:v];
-        }
-    }
-
-    UIView *bestContainer = [self selectBestPlayerFromCandidates:containerCandidates inWindow:win edge:edge];
-    UIView *bestFallback = [self selectBestPlayerFromCandidates:fallbackCandidates inWindow:win edge:edge];
-
-    if (bestContainer) {
-        CGRect r = [bestContainer convertRect:bestContainer.bounds toView:win];
-        if (CGRectGetMaxY(r) >= winH - 4.0 && bestFallback) {
-            CGRect fr = [bestFallback convertRect:bestFallback.bounds toView:win];
-            if (CGRectGetMaxY(fr) < winH - 4.0) {
-                return bestFallback;
-            }
-        }
-        return bestContainer;
-    }
-    return bestFallback;
 }
 
 - (void)searchViewTreeInWindow:(UIWindow *)win {
@@ -1330,12 +1574,10 @@ static CGFloat LGFActualVideoBottomY(UIView *player, UIWindow *win) {
     UIView *foundTabBar = nil;
     NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:win];
     NSInteger visited = 0;
-    while (stack.count > 0 && visited < 650) {
+    while (stack.count > 0 && visited < 700) {
         UIView *v = stack.lastObject;
         [stack removeLastObject];
         visited++;
-
-        if (v == self.outerHost) continue;
 
         if (LGFIsFeedProgressBar(v, win)) {
             LGFTrackProgressBar(v);
@@ -1346,12 +1588,181 @@ static CGFloat LGFActualVideoBottomY(UIView *player, UIWindow *win) {
             [gAllPlayers addObject:v];
         }
 
-        if (v.hidden || v.alpha < 0.05) continue;
-
         if (!foundTabBar) {
             if ((gClsTTKTabBar && [v isKindOfClass:gClsTTKTabBar]) ||
                 [v isKindOfClass:[UITabBar class]]) {
                 foundTabBar = v;
+            }
+        }
+
+        if (v.hidden || v.alpha < 0.05) continue;
+
+        for (UIView *sub in v.subviews) {
+            [stack addObject:sub];
+        }
+    }
+
+    if (foundTabBar) {
+        [self noteTabBarSeen:foundTabBar];
+    }
+}
+
+- (UIView *)findEnclosingFeedCellForPlayer:(UIView *)player inWindow:(UIWindow *)win {
+    CGFloat winH = win.bounds.size.height;
+    UIView *cur = player.superview;
+    while (cur && cur != win) {
+        if ([cur isKindOfClass:[UITableViewCell class]] ||
+            [cur isKindOfClass:[UICollectionViewCell class]]) {
+            if (cur.bounds.size.height >= winH * 0.50) {
+                return cur;
+            }
+        }
+        NSString *cls = NSStringFromClass([cur class]);
+        if (([cls containsString:@"FeedViewCell"] || [cls containsString:@"FeedTableViewCell"]) &&
+            cur.bounds.size.height >= winH * 0.50) {
+            return cur;
+        }
+        cur = cur.superview;
+    }
+    return player.superview;
+}
+
+- (NSArray<UIView *> *)collectVisibleFeedPlayersInWindow:(UIWindow *)win {
+    CGFloat winW = win.bounds.size.width;
+    CGFloat winH = win.bounds.size.height;
+    CGRect visibleBounds = CGRectMake(-winW * 0.25, -winH * 0.40, winW * 1.50, winH * 1.80);
+
+    NSMutableArray<UIView *> *containers = [NSMutableArray array];
+    NSMutableArray<UIView *> *fallbacks = [NSMutableArray array];
+
+    for (UIView *v in gAllPlayers.allObjects) {
+        if (v.window != win || v.hidden || v.alpha < 0.05) continue;
+        CGRect r = [v convertRect:v.bounds toView:win];
+        if (r.size.width < winW * 0.55 || r.size.height < winH * 0.18) continue;
+        if (!CGRectIntersectsRect(r, visibleBounds)) continue;
+
+        if (gClsTTKFeedPlayerContainer && [v isKindOfClass:gClsTTKFeedPlayerContainer]) {
+            [containers addObject:v];
+        } else if (gClsAWEVideoPlayerView && [v isKindOfClass:gClsAWEVideoPlayerView]) {
+            [fallbacks addObject:v];
+        }
+    }
+
+    if (containers.count == 0) return fallbacks;
+
+    // Prefer TTKFeedPlayerContainerView, keeping fallback only if not inside an already-selected container
+    NSMutableArray<UIView *> *result = [NSMutableArray arrayWithArray:containers];
+    for (UIView *fb in fallbacks) {
+        BOOL covered = NO;
+        for (UIView *c in containers) {
+            if (fb == c || [fb isDescendantOfView:c] || [c isDescendantOfView:fb]) {
+                covered = YES;
+                break;
+            }
+        }
+        if (!covered) [result addObject:fb];
+    }
+    return result;
+}
+
+- (CGRect)detectVideoContentRectForPlayer:(UIView *)player
+                           inTargetParent:(UIView *)parent
+                                 inWindow:(UIWindow *)win
+                          outTTPlayerView:(UIView * __autoreleasing *)outTTPlayer
+                             outImageView:(UIImageView * __autoreleasing *)outImgView {
+    CGRect playerRectInParent = [player convertRect:player.bounds toView:parent];
+    CGRect bestRect = playerRectInParent;
+    CGFloat winW = win.bounds.size.width;
+    CGFloat winH = win.bounds.size.height;
+    BOOL foundTighter = NO;
+
+    UIView *foundTT = nil;
+    UIImageView *foundImg = nil;
+
+    SEL videoAreaSel = NSSelectorFromString(@"videoAreaFrame");
+    SEL videoRectSel = NSSelectorFromString(@"videoRect");
+
+    NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:player];
+    NSInteger visited = 0;
+    while (stack.count > 0 && visited < 40) {
+        UIView *v = stack.lastObject;
+        [stack removeLastObject];
+        visited++;
+
+        if (v.hidden || v.alpha < 0.05) continue;
+
+        NSString *cls = NSStringFromClass([v class]);
+        if (!foundTT && ((gClsTTPlayerView && [v isKindOfClass:gClsTTPlayerView]) ||
+                         [cls containsString:@"TTPlayerView"] ||
+                         [cls containsString:@"TTMetalView"] ||
+                         [v respondsToSelector:NSSelectorFromString(@"playerController")])) {
+            foundTT = v;
+        }
+        if (!foundImg && [v isKindOfClass:[UIImageView class]] && ((UIImageView *)v).image != nil) {
+            CGRect ir = [v convertRect:v.bounds toView:win];
+            if (ir.size.width >= winW * 0.55 && ir.size.height >= winH * 0.18) {
+                foundImg = (UIImageView *)v;
+            }
+        }
+
+        // Check videoAreaFrame on TTPlayerView / player container (verify CGRect encoding!)
+        if (LGFMethodReturnStartsWith(v, videoAreaSel, "{CGRect")) {
+            CGRect va = ((CGRect (*)(id, SEL))objc_msgSend)(v, videoAreaSel);
+            if (!CGRectIsEmpty(va) && va.size.width >= winW * 0.45 && va.size.height >= winH * 0.15) {
+                CGRect mapped = [v convertRect:va toView:parent];
+                if (!foundTighter || CGRectGetMaxY(mapped) < CGRectGetMaxY(bestRect)) {
+                    bestRect = mapped;
+                    foundTighter = YES;
+                }
+            }
+        }
+
+        // Check AVPlayerLayer videoRect
+        if (gClsAVPlayerLayer && [v.layer isKindOfClass:gClsAVPlayerLayer] && [v.layer respondsToSelector:videoRectSel]) {
+            CGRect vr = ((CGRect (*)(id, SEL))objc_msgSend)(v.layer, videoRectSel);
+            if (!CGRectIsEmpty(vr) && vr.size.width >= winW * 0.45 && vr.size.height >= winH * 0.15) {
+                CGRect mapped = [v convertRect:vr toView:parent];
+                if (!foundTighter || CGRectGetMaxY(mapped) < CGRectGetMaxY(bestRect)) {
+                    bestRect = mapped;
+                    foundTighter = YES;
+                }
+            }
+        }
+
+        for (CALayer *sublayer in v.layer.sublayers) {
+            if (sublayer.hidden || sublayer.opacity < 0.05) continue;
+            NSString *lcls = NSStringFromClass([sublayer class]);
+            BOOL isRenderLayer = (gClsAVPlayerLayer && [sublayer isKindOfClass:gClsAVPlayerLayer]) ||
+                                 [lcls containsString:@"Metal"] ||
+                                 [lcls containsString:@"EAGL"] ||
+                                 [lcls containsString:@"SampleBufferDisplayLayer"];
+            if (!isRenderLayer) continue;
+
+            CGRect mapped = CGRectZero;
+            if (gClsAVPlayerLayer && [sublayer isKindOfClass:gClsAVPlayerLayer] && [sublayer respondsToSelector:videoRectSel]) {
+                CGRect vr = ((CGRect (*)(id, SEL))objc_msgSend)(sublayer, videoRectSel);
+                if (!CGRectIsEmpty(vr) && vr.size.height >= winH * 0.15) {
+                    mapped = [sublayer convertRect:vr toLayer:parent.layer];
+                }
+            }
+            if (CGRectIsEmpty(mapped)) {
+                mapped = [v.layer convertRect:sublayer.frame toLayer:parent.layer];
+            }
+            if (mapped.size.width >= winW * 0.45 && mapped.size.height >= winH * 0.15) {
+                if (!foundTighter || CGRectGetMaxY(mapped) < CGRectGetMaxY(bestRect)) {
+                    bestRect = mapped;
+                    foundTighter = YES;
+                }
+            }
+        }
+
+        if (v != player && ([cls containsString:@"TTMetalView"] || [cls containsString:@"Render"] || [cls containsString:@"GLView"])) {
+            CGRect vr = [v convertRect:v.bounds toView:parent];
+            if (vr.size.width >= winW * 0.45 && vr.size.height >= winH * 0.15) {
+                if (!foundTighter || CGRectGetMaxY(vr) < CGRectGetMaxY(bestRect)) {
+                    bestRect = vr;
+                    foundTighter = YES;
+                }
             }
         }
 
@@ -1360,728 +1771,483 @@ static CGFloat LGFActualVideoBottomY(UIView *player, UIWindow *win) {
         }
     }
 
-    if (foundTabBar) {
-        self.cachedTabBar = foundTabBar;
-    }
+    if (outTTPlayer) *outTTPlayer = foundTT;
+    if (outImgView) *outImgView = foundImg;
+    return bestRect;
 }
 
-// MARK: Compact Hotbar on Scroll (Shrinks Glass Capsule Only, Keeps Full-Size Centered Icons)
+- (BOOL)sampleBlackBottomForOverlay:(LGFCellBlurOverlay *)ov
+                             player:(UIView *)player
+                       ttPlayerView:(UIView *)ttPlayer
+                          imageView:(UIImageView *)imgView
+                  videoRectInParent:(CGRect)videoRect
+                      sampleAnchorY:(CGFloat)seamYInParent
+               allowLivePixelBuffer:(BOOL)allowLivePixelBuffer {
+    CFTimeInterval now = CACurrentMediaTime();
 
-- (BOOL)isBadgeOrIndicatorLabel:(UILabel *)lbl {
-    if (lbl.backgroundColor && CGColorGetAlpha(lbl.backgroundColor.CGColor) > 0.1) return YES;
-    if (lbl.superview) {
-        if (lbl.superview.layer.cornerRadius >= 4.0 && lbl.superview.bounds.size.width < 40.0) return YES;
-        NSString *scls = NSStringFromClass([lbl.superview class]);
-        if ([scls containsString:@"Badge"] || [scls containsString:@"Notice"] ||
-            [scls containsString:@"Unread"] || [scls containsString:@"Bubble"] ||
-            [scls containsString:@"Dot"] || [scls containsString:@"Red"]) {
-            return YES;
-        }
+    // Resolve playerController if present on player or ttPlayer
+    id pCtrl = nil;
+    SEL ctrlSel = NSSelectorFromString(@"playerController");
+    if (ttPlayer && [ttPlayer respondsToSelector:ctrlSel]) {
+        pCtrl = ((id (*)(id, SEL))objc_msgSend)(ttPlayer, ctrlSel);
     }
-    NSString *cls = NSStringFromClass([lbl class]);
-    return ([cls containsString:@"Badge"] || [cls containsString:@"Notice"] ||
-            [cls containsString:@"Unread"] || [cls containsString:@"Bubble"] ||
-            [cls containsString:@"Dot"] || [cls containsString:@"Red"]);
-}
-
-- (BOOL)isBadgeOrIndicatorView:(UIView *)v {
-    if (!v) return NO;
-    if ([v isKindOfClass:[UILabel class]]) {
-        return [self isBadgeOrIndicatorLabel:(UILabel *)v];
-    }
-    NSString *cls = NSStringFromClass([v class]);
-    if ([cls containsString:@"Badge"] || [cls containsString:@"Notice"] ||
-        [cls containsString:@"Unread"] || [cls containsString:@"Bubble"] ||
-        [cls containsString:@"Dot"]) {
-        return YES;
-    }
-    CGSize sz = v.bounds.size;
-    if (sz.width > 0.0 && sz.width <= 12.0 && sz.height > 0.0 && sz.height <= 12.0 &&
-        v.layer.cornerRadius >= 2.0 && v.backgroundColor &&
-        CGColorGetAlpha(v.backgroundColor.CGColor) > 0.2) {
-        return YES;
-    }
-    return NO;
-}
-
-- (BOOL)view:(UIView *)candidate isDescendantOfAny:(NSArray<UIView *> *)views {
-    for (UIView *root in views) {
-        if (candidate == root || [candidate isDescendantOfView:root]) {
-            return YES;
-        }
-    }
-    return NO;
-}
-
-- (void)recordNormalTabBarGeometry:(UIView *)tabBar {
-    if (!tabBar || self.isCompactMode || gApplyingCompactLayout) return;
-    if (!CGAffineTransformIsIdentity(tabBar.transform)) return;
-
-    UIView *glassView = LGFFindLiquidGlassChromeView(tabBar);
-    if (glassView && !CGRectIsEmpty(glassView.frame) && glassView.frame.size.height >= 36.0) {
-        objc_setAssociatedObject(tabBar, kNormalGlassFrameKey, [NSValue valueWithCGRect:glassView.frame], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(tabBar, kNormalGlassRadiusKey, @(glassView.layer.cornerRadius), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (!pCtrl && [player respondsToSelector:ctrlSel]) {
+        pCtrl = ((id (*)(id, SEL))objc_msgSend)(player, ctrlSel);
     }
 
-    UIView *pillView = LGFFindSelectionPillView(tabBar, glassView);
-    if (pillView && !CGRectIsEmpty(pillView.frame) && pillView.frame.size.height >= 28.0) {
-        objc_setAssociatedObject(tabBar, kNormalPillFrameKey, [NSValue valueWithCGRect:pillView.frame], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(tabBar, kNormalPillRadiusKey, @(pillView.layer.cornerRadius), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
-}
+    UIImage *coverImg = imgView ? imgView.image : nil;
+    CGSize vSz = videoRect.size;
+    BOOL sourceChanged = (ttPlayer != ov.lastSampledTTPlayer ||
+                          pCtrl != ov.lastSampledPlayerController ||
+                          coverImg != ov.lastSampledImage ||
+                          fabs(vSz.width - ov.lastVideoSize.width) > 2.0 ||
+                          fabs(vSz.height - ov.lastVideoSize.height) > 2.0);
 
-- (void)collectTabBarElementsInTabBar:(UIView *)tabBar
-                              titles:(NSMutableArray<UILabel *> *)titles
-                          plusTargets:(NSMutableArray<UIView *> *)plusTargets
-                       buttonIconSets:(NSMutableArray<NSMutableArray<UIView *> *> *)buttonIconSets
-                      buttonBadgeSets:(NSMutableArray<NSMutableArray<UIView *> *> *)buttonBadgeSets {
-    NSMutableArray<UIView *> *buttonViews = [NSMutableArray array];
-    NSMutableSet<NSValue *> *seenButtons = [NSMutableSet set];
-
-    SEL buttonsSel = NSSelectorFromString(@"buttons");
-    if ([tabBar respondsToSelector:buttonsSel]) {
-        id arr = ((id (*)(id, SEL))objc_msgSend)(tabBar, buttonsSel);
-        if ([arr isKindOfClass:[NSArray class]]) {
-            for (id item in (NSArray *)arr) {
-                if ([item isKindOfClass:[UIView class]]) {
-                    UIView *bv = (UIView *)item;
-                    if (!bv.hidden && bv.alpha >= 0.05 && bv.bounds.size.width > 1.0) {
-                        NSValue *k = [NSValue valueWithPointer:(__bridge const void *)bv];
-                        if (![seenButtons containsObject:k]) {
-                            [seenButtons addObject:k];
-                            [buttonViews addObject:bv];
-                        }
-                    }
-                }
-            }
-        }
+    if (sourceChanged) {
+        ov.hasValidPixelSample = NO;
+        ov.pixelBottomIsBlack = NO;
+        ov.pixelSampleMisses = 0;
+        ov.lastPixelSampleTime = 0.0;
+        ov.lastSampledTTPlayer = ttPlayer;
+        ov.lastSampledPlayerController = pCtrl;
+        ov.lastSampledImage = coverImg;
+        ov.lastVideoSize = vSz;
     }
 
-    UIView *glassView = LGFFindLiquidGlassChromeView(tabBar);
-    NSMutableArray<UIView *> *scanRoots = [NSMutableArray arrayWithObject:tabBar];
-    if ([glassView isKindOfClass:[UIVisualEffectView class]]) {
-        [scanRoots addObject:((UIVisualEffectView *)glassView).contentView];
-    }
-    for (UIView *root in scanRoots) {
-        for (UIView *sub in root.subviews) {
-            if (sub.hidden || sub.alpha < 0.05 || sub.bounds.size.width <= 1.0) continue;
-            NSString *cls = NSStringFromClass([sub class]);
-            BOOL isBtn = (gClsTTKTabBarButton && [sub isKindOfClass:gClsTTKTabBarButton]) ||
-                         [cls containsString:@"Plus"] ||
-                         [cls containsString:@"TabBarButton"];
-            if (isBtn && ![cls containsString:@"ContentView"]) {
-                NSValue *k = [NSValue valueWithPointer:(__bridge const void *)sub];
-                if (![seenButtons containsObject:k]) {
-                    [seenButtons addObject:k];
-                    [buttonViews addObject:sub];
-                }
-            }
-        }
+    if (videoRect.size.height < 40.0 || videoRect.size.width < 40.0) {
+        return ov.pixelBottomIsBlack;
     }
 
-    SEL contentViewSel = NSSelectorFromString(@"contentView");
-    SEL imgSel = NSSelectorFromString(@"imageView");
-    SEL selImgSel = NSSelectorFromString(@"selectedImageView");
-    SEL customSel = NSSelectorFromString(@"customView");
+    // Compute exact normalized Y strip RIGHT ABOVE the dock seam (catches black bars of ANY height!)
+    CGFloat seamRelY = (seamYInParent - CGRectGetMinY(videoRect)) / videoRect.size.height;
+    CGFloat seamNormEnd = MAX(0.05, MIN(0.996, seamRelY - 0.002));
+    CGFloat seamNormStart = MAX(0.02, seamNormEnd - 0.016);
 
-    for (UIView *btn in buttonViews) {
-        NSString *btnCls = NSStringFromClass([btn class]);
+    // Also compute bottom edge strip of the video itself (in case video ends near seam)
+    CGFloat endNormStart = 0.980;
+    CGFloat endNormEnd = 0.996;
+    BOOL checkSecondStrip = (fabs(seamNormEnd - endNormEnd) > 0.03);
 
-        // Collect all non-badge tab title UILabels inside this button
-        NSMutableArray<UIView *> *lblQueue = [NSMutableArray arrayWithObject:btn];
-        NSInteger lblVisited = 0;
-        while (lblQueue.count > 0 && lblVisited < 30) {
-            UIView *v = lblQueue.firstObject;
-            [lblQueue removeObjectAtIndex:0];
-            lblVisited++;
-            if ([v isKindOfClass:[UILabel class]]) {
-                UILabel *lbl = (UILabel *)v;
-                if (lbl.text.length > 0 && ![self isBadgeOrIndicatorLabel:lbl]) {
-                    [titles addObject:lbl];
-                }
-            } else {
-                for (UIView *sub in v.subviews) [lblQueue addObject:sub];
-            }
-        }
-
-        if ([btnCls containsString:@"Plus"]) {
-            [plusTargets addObject:btn];
-            continue;
-        }
-
-        UIView *cv = btn;
-        if ([btn respondsToSelector:contentViewSel]) {
-            id obj = ((id (*)(id, SEL))objc_msgSend)(btn, contentViewSel);
-            if ([obj isKindOfClass:[UIView class]]) cv = (UIView *)obj;
-        }
-
-        NSMutableArray<UIView *> *btnIcons = [NSMutableArray array];
-        NSMutableSet<NSValue *> *seenIcons = [NSMutableSet set];
-        void (^addIcon)(UIView *) = ^(UIView *candidate) {
-            if (![candidate isKindOfClass:[UIView class]] || candidate == cv || candidate == btn) return;
-            if ([candidate isKindOfClass:[UILabel class]] || [self isBadgeOrIndicatorView:candidate]) return;
-            NSValue *k = [NSValue valueWithPointer:(__bridge const void *)candidate];
-            if ([seenIcons containsObject:k]) return;
-            if ([self view:candidate isDescendantOfAny:btnIcons]) return;
-            [seenIcons addObject:k];
-            [btnIcons addObject:candidate];
-        };
-
-        if ([cv respondsToSelector:imgSel]) {
-            addIcon(((id (*)(id, SEL))objc_msgSend)(cv, imgSel));
-        }
-        if ([cv respondsToSelector:selImgSel]) {
-            addIcon(((id (*)(id, SEL))objc_msgSend)(cv, selImgSel));
-        }
-        if ([cv respondsToSelector:customSel]) {
-            addIcon(((id (*)(id, SEL))objc_msgSend)(cv, customSel));
+    // 1. Always safe & instant (even mid-scroll!): sample cover UIImageView via CoreGraphics
+    if (!ov.hasValidPixelSample && coverImg && coverImg.CGImage) {
+        NSNumber *cached = objc_getAssociatedObject(coverImg, kImageBlackBottomCacheKey);
+        if (cached) {
+            ov.hasValidPixelSample = YES;
+            ov.pixelBottomIsBlack = [cached boolValue];
+            if (!allowLivePixelBuffer) return ov.pixelBottomIsBlack;
         } else {
-            addIcon(LGFReadSwiftSubviewIvar(cv, "customView"));
+            BOOL seamBlack = LGFSampleUIImageBottomIsBlack(coverImg, seamNormStart, seamNormEnd);
+            BOOL edgeBlack = checkSecondStrip ? LGFSampleUIImageBottomIsBlack(coverImg, endNormStart, endNormEnd) : NO;
+            BOOL isBlack = (seamBlack || edgeBlack);
+            objc_setAssociatedObject(coverImg, kImageBlackBottomCacheKey, @(isBlack), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            ov.hasValidPixelSample = YES;
+            ov.pixelBottomIsBlack = isBlack;
+            if (!allowLivePixelBuffer) return isBlack;
         }
-        addIcon(LGFReadSwiftSubviewIvar(cv, "$__lazy_storage_$_animationView"));
-
-        if (btnIcons.count == 0) {
-            NSMutableArray<UIView *> *q = [NSMutableArray arrayWithArray:cv.subviews];
-            NSMutableArray<NSNumber *> *depths = [NSMutableArray array];
-            for (NSUInteger i = 0; i < cv.subviews.count; i++) [depths addObject:@1];
-            NSInteger vis = 0;
-            while (q.count > 0 && vis < 24) {
-                UIView *v = q.firstObject;
-                NSInteger d = [depths.firstObject integerValue];
-                [q removeObjectAtIndex:0];
-                [depths removeObjectAtIndex:0];
-                vis++;
-
-                if ([v isKindOfClass:[UILabel class]] || [self isBadgeOrIndicatorView:v]) continue;
-                CGSize sz = v.bounds.size;
-                NSString *vcls = NSStringFromClass([v class]);
-                BOOL isIconClass = [v isKindOfClass:[UIImageView class]] ||
-                                   [vcls containsString:@"Lottie"] ||
-                                   [vcls containsString:@"Animation"] ||
-                                   [vcls containsString:@"Avatar"];
-                if (isIconClass && sz.width >= 14.0 && sz.width <= 46.0 && sz.height >= 14.0 && sz.height <= 46.0) {
-                    addIcon(v);
-                    continue;
-                }
-                if (d < 2) {
-                    for (UIView *sub in v.subviews) {
-                        [q addObject:sub];
-                        [depths addObject:@(d + 1)];
-                    }
-                }
-            }
-        }
-
-        NSMutableArray<UIView *> *btnBadges = [NSMutableArray array];
-        NSMutableArray<UIView *> *bq = [NSMutableArray arrayWithArray:btn.subviews];
-        NSInteger bvis = 0;
-        while (bq.count > 0 && bvis < 30) {
-            UIView *v = bq.firstObject;
-            [bq removeObjectAtIndex:0];
-            bvis++;
-            if (v == btn || v == cv) {
-                for (UIView *sub in v.subviews) [bq addObject:sub];
-                continue;
-            }
-            if ([self view:v isDescendantOfAny:btnIcons]) continue;
-            if ([self isBadgeOrIndicatorView:v] &&
-                ![self view:v isDescendantOfAny:btnBadges] &&
-                v.bounds.size.width <= 36.0 && v.bounds.size.height <= 26.0) {
-                [btnBadges addObject:v];
-                continue;
-            }
-            for (UIView *sub in v.subviews) [bq addObject:sub];
-        }
-
-        [buttonIconSets addObject:btnIcons];
-        [buttonBadgeSets addObject:btnBadges];
-    }
-}
-
-- (void)setTabBarCompact:(BOOL)compact tabBar:(UIView *)tabBar animated:(BOOL)animated forceReapply:(BOOL)forceReapply {
-    if (!tabBar || gApplyingCompactLayout) return;
-    if (!forceReapply && self.isCompactMode == compact) return;
-
-    if (compact && !self.isCompactMode) {
-        [self recordNormalTabBarGeometry:tabBar];
     }
 
-    gApplyingCompactLayout = YES;
-    self.isCompactMode = compact;
-    tabBar.transform = CGAffineTransformIdentity;
+    // Never call copyPixelBuffer during active scrolling or on incoming/off-center cells!
+    if (!allowLivePixelBuffer) {
+        return ov.pixelBottomIsBlack;
+    }
 
-    BOOL gtokIconsOnly = [[NSUserDefaults standardUserDefaults] boolForKey:@"GTokTabBarIconsOnly"];
-    UIView *glassView = LGFFindLiquidGlassChromeView(tabBar);
-    UIView *pillView = LGFFindSelectionPillView(tabBar, glassView);
+    // Throttle live pixel sampling (~2.5 Hz once valid, ~6 Hz while waiting for first live frame)
+    CFTimeInterval interval = ov.hasValidPixelSample ? 0.40 : 0.16;
+    if (now - ov.lastPixelSampleTime < interval) {
+        return ov.pixelBottomIsBlack;
+    }
+    ov.lastPixelSampleTime = now;
 
-    NSValue *glassRectVal = objc_getAssociatedObject(tabBar, kNormalGlassFrameKey);
-    NSNumber *glassRadVal = objc_getAssociatedObject(tabBar, kNormalGlassRadiusKey);
-    NSValue *pillRectVal = objc_getAssociatedObject(tabBar, kNormalPillFrameKey);
-    NSNumber *pillRadVal = objc_getAssociatedObject(tabBar, kNormalPillRadiusKey);
+    BOOL viewIsPortrait = (videoRect.size.height >= videoRect.size.width);
 
-    CGRect origGlassFrame = glassRectVal ? [glassRectVal CGRectValue] : (glassView ? glassView.frame : CGRectZero);
-    CGFloat origGlassRadius = glassRadVal ? [glassRadVal doubleValue] : (glassView ? glassView.layer.cornerRadius : 0.0);
-    CGRect origPillFrame = pillRectVal ? [pillRectVal CGRectValue] : (pillView ? pillView.frame : CGRectZero);
-    CGFloat origPillRadius = pillRadVal ? [pillRadVal doubleValue] : (pillView ? pillView.layer.cornerRadius : 0.0);
-
-    NSMutableArray<UILabel *> *titles = [NSMutableArray array];
-    NSMutableArray<UIView *> *plusTargets = [NSMutableArray array];
-    NSMutableArray<NSMutableArray<UIView *> *> *buttonIconSets = [NSMutableArray array];
-    NSMutableArray<NSMutableArray<UIView *> *> *buttonBadgeSets = [NSMutableArray array];
-    [self collectTabBarElementsInTabBar:tabBar
-                                 titles:titles
-                            plusTargets:plusTargets
-                         buttonIconSets:buttonIconSets
-                        buttonBadgeSets:buttonBadgeSets];
-
-    CGFloat screenScale = tabBar.window.screen.scale ?: [UIScreen mainScreen].scale;
-    if (screenScale < 1.0) screenScale = 2.0;
-
-    void (^applyBlock)(void) = ^{
-        CGFloat targetCenterYInTabBar = CGRectGetMidY(tabBar.bounds);
-
-        if (glassView && !CGRectIsEmpty(origGlassFrame)) {
-            if (compact) {
-                CGFloat dH = round(origGlassFrame.size.height * 0.20);
-                CGFloat newGlassH = MAX(42.0, origGlassFrame.size.height - dH);
-                CGFloat actualDH = origGlassFrame.size.height - newGlassH;
-                glassView.transform = CGAffineTransformIdentity;
-                glassView.frame = CGRectMake(origGlassFrame.origin.x,
-                                             origGlassFrame.origin.y + actualDH,
-                                             origGlassFrame.size.width,
-                                             newGlassH);
-                CGFloat baseR = (origGlassRadius > 0.1) ? origGlassRadius : (newGlassH * 0.5);
-                CGFloat newGlassR = MIN(baseR, newGlassH * 0.5);
-                glassView.layer.cornerRadius = newGlassR;
-                if (glassView.layer.shadowPath != NULL) {
-                    glassView.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:glassView.bounds cornerRadius:newGlassR].CGPath;
-                }
-                CGRect compactGlassInTabBar = [glassView convertRect:glassView.bounds toView:tabBar];
-                targetCenterYInTabBar = CGRectGetMidY(compactGlassInTabBar);
-
-                if (pillView && pillView.superview && !CGRectIsEmpty(origPillFrame)) {
-                    CGFloat pillPad = MAX(3.0, (origGlassFrame.size.height - origPillFrame.size.height) * 0.5);
-                    CGFloat newPillH = MAX(34.0, newGlassH - pillPad * 2.0);
-                    CGPoint midInPillSuper = [tabBar convertPoint:CGPointMake(0.0, targetCenterYInTabBar) toView:pillView.superview];
-                    CGFloat newPillY = round((midInPillSuper.y - newPillH * 0.5) * screenScale) / screenScale;
-                    CGRect curPillFrame = pillView.frame;
-                    pillView.transform = CGAffineTransformIdentity;
-                    pillView.frame = CGRectMake(curPillFrame.origin.x, newPillY, curPillFrame.size.width, newPillH);
-                    pillView.layer.cornerRadius = newPillH * 0.5;
-                }
+    // 2. Settled live decoded frame ONLY on real TTPlayerView with opened player & verified CVPixelBuffer return type
+    if (gCVAvailable && ttPlayer && ttPlayer.window && gClsTTPlayerView && [ttPlayer isKindOfClass:gClsTTPlayerView]) {
+        // Verify internal TTAVPlayer is actually opened and not tearing down
+        BOOL playerReady = YES;
+        SEL playerSel = NSSelectorFromString(@"player");
+        if ([ttPlayer respondsToSelector:playerSel]) {
+            id avPlayer = ((id (*)(id, SEL))objc_msgSend)(ttPlayer, playerSel);
+            if (!avPlayer) {
+                playerReady = NO;
             } else {
-                glassView.transform = CGAffineTransformIdentity;
-                glassView.frame = origGlassFrame;
-                if (origGlassRadius > 0.1) {
-                    glassView.layer.cornerRadius = origGlassRadius;
+                SEL openedSel = NSSelectorFromString(@"isPlayerOpened");
+                if ([avPlayer respondsToSelector:openedSel]) {
+                    playerReady = ((BOOL (*)(id, SEL))objc_msgSend)(avPlayer, openedSel);
                 }
-                if (glassView.layer.shadowPath != NULL) {
-                    glassView.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:glassView.bounds cornerRadius:glassView.layer.cornerRadius].CGPath;
-                }
-                if (pillView && !CGRectIsEmpty(origPillFrame)) {
-                    CGRect curPillFrame = pillView.frame;
-                    pillView.transform = CGAffineTransformIdentity;
-                    pillView.frame = CGRectMake(curPillFrame.origin.x,
-                                                origPillFrame.origin.y,
-                                                curPillFrame.size.width,
-                                                origPillFrame.size.height);
-                    if (origPillRadius > 0.1) {
-                        pillView.layer.cornerRadius = origPillRadius;
+            }
+        }
+
+        SEL copySel = NSSelectorFromString(@"copyPixelBuffer");
+        if (playerReady && LGFMethodReturnStartsWith(ttPlayer, copySel, "^{__CVBuffer")) {
+            LGFCVPixelBufferRef pb = NULL;
+            @try {
+                pb = ((LGFCVPixelBufferRef (*)(id, SEL))objc_msgSend)(ttPlayer, copySel);
+            } @catch (__unused NSException *e) {
+                pb = NULL;
+            }
+
+            if (pb) {
+                BOOL isValidCV = (gCFGetTypeID(pb) == gCVGetTypeID());
+                if (isValidCV) {
+                    NSInteger rotType = 0;
+                    SEL rotSel = NSSelectorFromString(@"rotateType");
+                    if (LGFMethodReturnStartsWith(ttPlayer, rotSel, "q") ||
+                        LGFMethodReturnStartsWith(ttPlayer, rotSel, "Q") ||
+                        LGFMethodReturnStartsWith(ttPlayer, rotSel, "i") ||
+                        LGFMethodReturnStartsWith(ttPlayer, rotSel, "I")) {
+                        rotType = ((NSInteger (*)(id, SEL))objc_msgSend)(ttPlayer, rotSel);
                     }
+
+                    BOOL seamBlack = LGFSamplePixelBufferBottomIsBlack(pb, seamNormStart, seamNormEnd, rotType, viewIsPortrait);
+                    BOOL edgeBlack = checkSecondStrip
+                        ? LGFSamplePixelBufferBottomIsBlack(pb, endNormStart, endNormEnd, rotType, viewIsPortrait)
+                        : NO;
+                    gCVRelease(pb);
+
+                    ov.hasValidPixelSample = YES;
+                    ov.pixelSampleMisses = 0;
+                    ov.pixelBottomIsBlack = (seamBlack || edgeBlack);
+                    return ov.pixelBottomIsBlack;
                 }
             }
-        } else if (pillView && pillView.superview && !CGRectIsEmpty(origPillFrame)) {
-            CGRect pillInTabBar = [pillView convertRect:pillView.bounds toView:tabBar];
-            targetCenterYInTabBar = CGRectGetMidY(pillInTabBar);
         }
-
-        CGFloat targetLabelAlpha = (compact || gtokIconsOnly) ? 0.0 : 1.0;
-        for (UILabel *lbl in titles) {
-            lbl.alpha = targetLabelAlpha;
-        }
-
-        for (UIView *plusBtn in plusTargets) {
-            plusBtn.transform = CGAffineTransformIdentity;
-            if (compact) {
-                CGRect visRect = CGRectNull;
-                for (UIView *sub in plusBtn.subviews) {
-                    if (!sub.hidden && sub.alpha >= 0.05 && !CGRectIsEmpty(sub.bounds)) {
-                        CGRect r = [sub convertRect:sub.bounds toView:tabBar];
-                        visRect = CGRectIsNull(visRect) ? r : CGRectUnion(visRect, r);
-                    }
-                }
-                if (CGRectIsNull(visRect) || CGRectIsEmpty(visRect)) {
-                    visRect = [plusBtn convertRect:plusBtn.bounds toView:tabBar];
-                }
-                CGFloat dy = round((targetCenterYInTabBar - CGRectGetMidY(visRect)) * screenScale) / screenScale;
-                plusBtn.transform = CGAffineTransformMakeTranslation(0.0, dy);
-            }
-        }
-
-        for (NSUInteger i = 0; i < buttonIconSets.count; i++) {
-            NSMutableArray<UIView *> *icons = buttonIconSets[i];
-            NSMutableArray<UIView *> *badges = buttonBadgeSets[i];
-
-            if (!compact) {
-                for (UIView *icon in icons) icon.transform = CGAffineTransformIdentity;
-                for (UIView *badge in badges) badge.transform = CGAffineTransformIdentity;
-                continue;
-            }
-
-            CGFloat fallbackDeltaY = 0.0;
-            BOOL hasFallback = NO;
-            NSMutableArray<NSNumber *> *computedDeltas = [NSMutableArray arrayWithCapacity:icons.count];
-
-            for (UIView *icon in icons) {
-                icon.transform = CGAffineTransformIdentity;
-                if (icon.bounds.size.width >= 8.0 && icon.bounds.size.height >= 8.0 && !CGRectIsEmpty(icon.frame)) {
-                    CGRect iconInTabBar = [icon convertRect:icon.bounds toView:tabBar];
-                    CGFloat dy = round((targetCenterYInTabBar - CGRectGetMidY(iconInTabBar)) * screenScale) / screenScale;
-                    if (!hasFallback) {
-                        fallbackDeltaY = dy;
-                        hasFallback = YES;
-                    }
-                    [computedDeltas addObject:@(dy)];
-                } else {
-                    [computedDeltas addObject:@(NAN)];
-                }
-            }
-
-            for (NSUInteger j = 0; j < icons.count; j++) {
-                UIView *icon = icons[j];
-                CGFloat dy = [computedDeltas[j] doubleValue];
-                if (isnan(dy)) dy = hasFallback ? fallbackDeltaY : 0.0;
-                icon.transform = CGAffineTransformMakeTranslation(0.0, dy);
-            }
-
-            for (UIView *badge in badges) {
-                badge.transform = hasFallback
-                    ? CGAffineTransformMakeTranslation(0.0, fallbackDeltaY)
-                    : CGAffineTransformIdentity;
-            }
-        }
-    };
-
-    if (animated) {
-        self.compactAnimEndTime = CACurrentMediaTime() + 0.30;
-        [UIView animateWithDuration:0.28
-                              delay:0.0
-             usingSpringWithDamping:0.86
-              initialSpringVelocity:0.2
-                            options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
-                         animations:applyBlock
-                         completion:nil];
-    } else {
-        applyBlock();
     }
 
-    gApplyingCompactLayout = NO;
+    ov.pixelSampleMisses++;
+    return ov.pixelBottomIsBlack;
 }
 
-- (void)onCompactSettingChanged {
-    if (!LGFCompactOnScrollEnabled()) {
-        self.scrollAccumDelta = 0.0;
-        if (self.cachedTabBar) {
-            [self setTabBarCompact:NO tabBar:self.cachedTabBar animated:YES forceReapply:NO];
+- (void)hideTikTokBuiltInCellBottomViewsInCell:(UIView *)cell {
+    if (!cell) return;
+    for (UIView *sub in cell.subviews) {
+        NSString *cls = NSStringFromClass([sub class]);
+        if ([cls containsString:@"BottomBlur"] ||
+            [cls containsString:@"BottomMirror"] ||
+            [cls containsString:@"SmallDeviceBottom"]) {
+            if (!sub.hidden) sub.hidden = YES;
         }
     }
 }
 
-// MARK: Core Sync & Layout
+- (void)updateOverlay:(LGFCellBlurOverlay *)ov
+            forPlayer:(UIView *)player
+                 cell:(UIView *)cell
+               tabBar:(UIView *)tabBar
+             inWindow:(UIWindow *)win
+            edgeInWin:(CGFloat)edgeInWin
+        didMoveScroll:(BOOL *)didMoveOut {
+    UIView *parent = player.superview;
+    if (!parent || !player.window || player.window != win) return;
 
-- (void)syncNowForTabBar:(UIView *)tabBar {
-    UIWindow *win = tabBar.window ?: LGFKeyWindow();
-    if (!win) return;
-    self.cachedTabBar = tabBar;
-    LGFEnableProfileButtonGestures(tabBar);
-
-    UIView *player = [self pickActivePlayerInWindow:win];
-    if (player && (!self.cachedFeedScrollView || self.cachedFeedScrollView.window != win || self.cachedFeedScrollView.hidden)) {
-        UIScrollView *sv = [self findAncestorScrollViewForPlayer:player inWindow:win];
-        if (sv) self.cachedFeedScrollView = sv;
-    }
-
-    UIScrollView *feedSV = self.cachedFeedScrollView;
-    if (!feedSV || feedSV.window != win || feedSV.hidden || feedSV.alpha < 0.05) {
-        return;
-    }
-
-    [self hideTikTokTabBarBackgrounds:tabBar];
-    if (!tabBar || tabBar.window != win || tabBar.hidden || tabBar.alpha < 0.01) {
-        return;
-    }
-
-    self.outerHost.alpha = tabBar.alpha;
-    if (player && player.window == win && !player.hidden && player.alpha >= 0.05) {
-        self.lastLayoutApplied = NO;
-        [self updateLayoutForTabBar:tabBar player:player inWindow:win];
-    }
-}
-
-- (void)updateLayoutForTabBar:(UIView *)tabBar player:(UIView *)player inWindow:(UIWindow *)win {
+    ov.hostCell = cell;
     CGFloat winW = win.bounds.size.width;
     CGFloat winH = win.bounds.size.height;
 
-    CGRect tabBarRectInWin = [tabBar convertRect:tabBar.bounds toView:win];
-    CGFloat tabBarTop = CGRectGetMinY(tabBarRectInWin);
+    CGRect cellRectInWin = cell ? [cell convertRect:cell.bounds toView:win] : [parent convertRect:parent.bounds toView:win];
+    CFTimeInterval now = CACurrentMediaTime();
+    BOOL cellMoved = NO;
+    if (ov.hasLastCellWinY && fabs(cellRectInWin.origin.y - ov.lastCellWinY) > 0.4) {
+        cellMoved = YES;
+        self.lastScrollMotionTime = now;
+        if (didMoveOut) *didMoveOut = YES;
+    }
+    ov.lastCellWinY = cellRectInWin.origin.y;
+    ov.hasLastCellWinY = YES;
 
-    if (tabBarTop >= winH - 10.0) {
-        if (!self.outerHost.hidden) {
-            self.outerHost.hidden = YES;
-        }
-        self.lastLayoutApplied = NO;
-        return;
+    if (now - ov.lastUnclipCheckTime >= 0.8) {
+        ov.lastUnclipCheckTime = now;
+        [self hideTikTokBuiltInCellBottomViewsInCell:cell];
     }
 
-    if (tabBarTop > winH * 0.5 && tabBarTop < winH - 10.0) {
-        gSettledEdge = tabBarTop;
-    }
-
-    CGFloat edge = gSettledEdge;
+    // Convert edgeInWin into parent's coordinate system so the blur moves 1:1 with the cell!
     CGRect playerRectInWin = [player convertRect:player.bounds toView:win];
-    if (playerRectInWin.size.height <= winH * 0.20 || edge >= winH - 4.0 || edge <= 100.0) {
-        return;
-    }
+    CGRect playerRectInParent = [player convertRect:player.bounds toView:parent];
+    if (playerRectInParent.size.width < 80.0 || playerRectInParent.size.height < 80.0) return;
 
-    if (fabs(playerRectInWin.origin.x) >= winW * 0.92) {
-        if (!self.outerHost.hidden) {
-            self.outerHost.hidden = YES;
+    UIView *ttPlayer = nil;
+    UIImageView *imgView = nil;
+    CGRect videoRectInParent = [self detectVideoContentRectForPlayer:player
+                                                      inTargetParent:parent
+                                                            inWindow:win
+                                                     outTTPlayerView:&ttPlayer
+                                                        outImageView:&imgView];
+
+    // Map settled dock top edge from cell/screen into parent's local Y
+    CGFloat cellTopInParent = cell ? CGRectGetMinY([cell convertRect:cell.bounds toView:parent]) : 0.0;
+    CGFloat cellBottomInParent = cell ? CGRectGetMaxY([cell convertRect:cell.bounds toView:parent]) : winH;
+    CGFloat seamInParent = cellTopInParent + edgeInWin;
+
+    // Detect whether player is currently raised/shrunk by Comments panel (NOT a black-bottom video!)
+    BOOL isPlayerRaisedForComments = (playerRectInWin.size.height < winH * 0.65 &&
+                                      playerRectInWin.origin.y < 50.0 &&
+                                      !CGRectIsEmpty(ov.lastFullScreenHostFrame));
+
+    BOOL isCenteredActiveCell = (!cellMoved &&
+                                 fabs(cellRectInWin.origin.y) <= 8.0 &&
+                                 (now - self.lastScrollMotionTime >= 0.35) &&
+                                 (now - gLastTouchMoveTime >= 0.25));
+
+    BOOL isBlackBottom = NO;
+    if (isPlayerRaisedForComments) {
+        isBlackBottom = ov.lastFullScreenBlackBottom;
+        seamInParent = ov.lastFullScreenSeamInParent;
+    } else {
+        // 1. Geometry check: if rendered video stops >= 2.5pt above the dock, there is a black bar!
+        CGFloat videoBottomInParent = CGRectGetMaxY(videoRectInParent);
+        BOOL geometryGapBlack = (videoBottomInParent < seamInParent - 2.5);
+
+        // 2. Pixel check: cover UIImageView anytime; live TTPlayerView.copyPixelBuffer ONLY when settled & centered!
+        BOOL pixelBlack = NO;
+        if (!geometryGapBlack) {
+            pixelBlack = [self sampleBlackBottomForOverlay:ov
+                                                    player:player
+                                              ttPlayerView:ttPlayer
+                                                 imageView:imgView
+                                         videoRectInParent:videoRectInParent
+                                             sampleAnchorY:seamInParent
+                                      allowLivePixelBuffer:isCenteredActiveCell];
         }
-        self.currentPortalSource = nil;
-        self.lastLayoutApplied = NO;
+        isBlackBottom = (geometryGapBlack || pixelBlack);
+        ov.lastFullScreenBlackBottom = isBlackBottom;
+    }
+
+    CGFloat overlap = 28.0;
+    CGFloat hostTopY = MAX(cellTopInParent, seamInParent - overlap);
+    CGFloat hostBottomY = MAX(hostTopY + 1.0, MAX(cellBottomInParent, cellTopInParent + winH));
+    CGFloat totalH = MAX(1.0, hostBottomY - hostTopY);
+    CGFloat hostX = cell ? CGRectGetMinX([cell convertRect:cell.bounds toView:parent]) : 0.0;
+    CGFloat hostW = cell ? CGRectGetWidth([cell convertRect:cell.bounds toView:parent]) : winW;
+    CGRect hostFrame = isPlayerRaisedForComments
+        ? ov.lastFullScreenHostFrame
+        : CGRectMake(hostX, hostTopY, hostW, totalH);
+
+    if (!isPlayerRaisedForComments) {
+        ov.lastFullScreenHostFrame = hostFrame;
+        ov.lastFullScreenSeamInParent = seamInParent;
+    }
+
+    BOOL expectedHidden = isBlackBottom;
+    if (ov.lastLayoutApplied &&
+        ov.currentPortalSource == player &&
+        ov.hostView.superview == parent &&
+        ov.hostView.hidden == expectedHidden &&
+        expectedHidden == ov.lastHiddenForBlackBottom &&
+        CGRectEqualToRect(hostFrame, ov.lastHostFrame) &&
+        CGRectEqualToRect(playerRectInParent, ov.lastPlayerFrameInParent) &&
+        fabs(seamInParent - ov.lastSeamInParent) < 0.25) {
         return;
     }
 
-    UIView *host = tabBar.superview;
-    if (!host) return;
+    BOOL wasHidden = ov.hostView.hidden;
 
-    CGFloat actualVideoBottom = LGFActualVideoBottomY(player, win);
-    CGFloat playerMaxY = CGRectGetMaxY(playerRectInWin);
-    BOOL isFullFeedContainer = (playerRectInWin.size.height >= winH * 0.65 && playerMaxY >= edge - 8.0);
-    BOOL isCenteredSmallVideo = (playerRectInWin.origin.y >= 40.0 && playerMaxY < edge - 5.0);
-    BOOL isBlackBottomVideo = (isFullFeedContainer && actualVideoBottom < edge - 5.0) || isCenteredSmallVideo;
-    BOOL expectedHidden = isBlackBottomVideo;
+    ov.lastHostFrame = hostFrame;
+    ov.lastPlayerFrameInParent = playerRectInParent;
+    ov.lastSeamInParent = seamInParent;
+    ov.lastHiddenForBlackBottom = expectedHidden;
+    ov.lastLayoutApplied = YES;
 
-    if (self.lastLayoutApplied &&
-        player == self.lastLaidOutPlayer &&
-        self.currentPortalSource == player &&
-        self.outerHost.superview == host &&
-        self.outerHost.hidden == expectedHidden &&
-        expectedHidden == self.lastHiddenForBlackBottom &&
-        CGRectEqualToRect(playerRectInWin, self.lastPlayerRect) &&
-        fabs(edge - self.lastEdge) < 0.25 &&
-        fabs(actualVideoBottom - self.lastVideoBottomY) < 1.0 &&
-        CGSizeEqualToSize(win.bounds.size, self.lastWinSize)) {
-        return;
-    }
-
-    BOOL wasHidden = self.outerHost.hidden;
-
-    self.lastLaidOutPlayer = player;
-    self.lastPlayerRect = playerRectInWin;
-    self.lastEdge = edge;
-    self.lastVideoBottomY = actualVideoBottom;
-    self.lastWinSize = win.bounds.size;
-    self.lastHiddenForBlackBottom = expectedHidden;
-    self.lastLayoutApplied = YES;
-
-    if (isBlackBottomVideo) {
-        if (!self.outerHost.hidden) {
-            self.outerHost.hidden = YES;
+    if (isBlackBottom) {
+        if (!ov.hostView.hidden) {
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            ov.hostView.hidden = YES;
+            [CATransaction commit];
         }
         return;
     }
 
-    [self ensurePortalsForPlayer:player forceRebind:(wasHidden || self.currentPortalSource != player)];
+    [ov ensurePortalsForPlayer:player forceRebind:(wasHidden || ov.currentPortalSource != player)];
 
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
 
-    if (self.outerHost.superview != host) {
-        [host insertSubview:self.outerHost belowSubview:tabBar];
-    } else if ([host.subviews indexOfObject:self.outerHost] > [host.subviews indexOfObject:tabBar]) {
-        [host insertSubview:self.outerHost belowSubview:tabBar];
+    // Insert hostView directly ABOVE player inside the video cell (strictly verifying player.superview == parent!)
+    if (player.superview != parent) {
+        [CATransaction commit];
+        return;
+    }
+    if (ov.hostView.superview != parent) {
+        [parent insertSubview:ov.hostView aboveSubview:player];
+    } else {
+        NSUInteger pIdx = [parent.subviews indexOfObject:player];
+        NSUInteger hIdx = [parent.subviews indexOfObject:ov.hostView];
+        if (pIdx != NSNotFound && hIdx != NSNotFound && hIdx < pIdx) {
+            [parent insertSubview:ov.hostView aboveSubview:player];
+        }
     }
 
-    CGFloat overlap = 26.0;
-    CGFloat hostTopY = MAX(0.0, edge - overlap);
-    CGFloat actualOverlap = edge - hostTopY;
-    CGFloat totalH = MAX(1.0, winH - hostTopY);
+    ov.hostView.frame = hostFrame;
+    ov.hostView.alpha = 1.0;
+    ov.hostView.hidden = NO;
 
-    CGRect outerWinRect = CGRectMake(playerRectInWin.origin.x, hostTopY, winW, totalH);
-    CGRect outerHostRect = [win convertRect:outerWinRect toView:host];
-    self.outerHost.frame = outerHostRect;
-    self.outerHost.alpha = tabBar.alpha;
-    self.outerHost.hidden = NO;
+    CGFloat actualHostTopY = hostFrame.origin.y;
+    CGFloat actualTotalH = MAX(1.0, hostFrame.size.height);
+    CGFloat actualOverlap = MAX(1.0, seamInParent - actualHostTopY);
+    CGFloat ovRatio = MIN(0.92, actualOverlap / actualTotalH);
 
-    self.outerMask.frame = self.outerHost.bounds;
-    CGFloat ovRatio = MIN(0.95, actualOverlap / totalH);
-    self.outerMask.locations = @[
+    ov.outerMask.frame = ov.hostView.bounds;
+    ov.outerMask.locations = @[
         @0.0,
-        @(0.20 * ovRatio),
-        @(0.40 * ovRatio),
+        @(0.12 * ovRatio),
+        @(0.26 * ovRatio),
+        @(0.42 * ovRatio),
         @(0.58 * ovRatio),
-        @(0.74 * ovRatio),
-        @(0.88 * ovRatio),
+        @(0.72 * ovRatio),
+        @(0.84 * ovRatio),
+        @(0.92 * ovRatio),
         @(0.96 * ovRatio),
         @1.0
     ];
 
-    self.blurContainer.frame = self.outerHost.bounds;
-    if (self.fallbackBlurView) {
-        self.fallbackBlurView.frame = self.outerHost.bounds;
+    ov.blurContainer.frame = ov.hostView.bounds;
+    if (ov.fallbackBlurView) {
+        ov.fallbackBlurView.frame = ov.hostView.bounds;
     }
 
-    self.matteVeilView.frame = self.outerHost.bounds;
-    self.matteVeilLayer.frame = self.matteVeilView.bounds;
-    self.matteVeilLayer.locations = @[
+    ov.matteVeilView.frame = ov.hostView.bounds;
+    ov.matteVeilLayer.frame = ov.matteVeilView.bounds;
+    ov.matteVeilLayer.locations = @[
         @0.0,
-        @(0.65 * ovRatio),
+        @(0.60 * ovRatio),
         @(MIN(0.95, 1.15 * ovRatio)),
         @1.0
     ];
 
-    CGFloat py = playerRectInWin.origin.y;
-    CGFloat playerW = playerRectInWin.size.width;
-    CGFloat playerH = playerRectInWin.size.height;
-    CGFloat pMaxY = MIN(py + playerH, actualVideoBottom);
-    CGFloat playerMidX = CGRectGetMidX(playerRectInWin) - outerWinRect.origin.x;
-    CGFloat realBottomInHost = MIN(totalH, MAX(0.0, pMaxY - hostTopY));
+    // Natural 1:1 mirrored portal continuation (NO -2.6x stretching, NO blackSkirtView!)
+    CGFloat py = playerRectInParent.origin.y;
+    CGFloat playerW = playerRectInParent.size.width;
+    CGFloat playerH = playerRectInParent.size.height;
+    CGFloat pMaxY = MIN(py + playerH, CGRectGetMaxY(videoRectInParent));
+    CGFloat playerMidX = CGRectGetMidX(playerRectInParent) - hostFrame.origin.x;
+    CGFloat realBottomInHost = MIN(actualTotalH, MAX(0.0, pMaxY - actualHostTopY));
 
-    self.realClip.frame = CGRectMake(0.0, 0.0, winW, realBottomInHost);
+    ov.realClip.frame = CGRectMake(0.0, 0.0, hostFrame.size.width, realBottomInHost);
     CGFloat mirrorY = MAX(0.0, realBottomInHost - 2.0);
-    self.mirrorClip.frame = CGRectMake(0.0, mirrorY, winW, MAX(0.0, totalH - mirrorY));
+    ov.mirrorClip.frame = CGRectMake(0.0, mirrorY, hostFrame.size.width, MAX(0.0, actualTotalH - mirrorY));
 
-    CGFloat topCenterY = (py - hostTopY) + playerH * 0.5;
-    if (self.portalTop) {
-        self.portalTop.transform = CGAffineTransformIdentity;
-        self.portalTop.bounds = CGRectMake(0.0, 0.0, playerW, playerH);
-        self.portalTop.center = CGPointMake(playerMidX, topCenterY);
-    } else if (self.portalTopLayer) {
-        self.portalTopLayer.transform = CATransform3DIdentity;
-        self.portalTopLayer.bounds = CGRectMake(0.0, 0.0, playerW, playerH);
-        self.portalTopLayer.position = CGPointMake(playerMidX, topCenterY);
+    CGFloat topCenterY = (py - actualHostTopY) + playerH * 0.5;
+    if (ov.portalTop) {
+        ov.portalTop.transform = CGAffineTransformIdentity;
+        ov.portalTop.bounds = CGRectMake(0.0, 0.0, playerW, playerH);
+        ov.portalTop.center = CGPointMake(playerMidX, topCenterY);
+    } else if (ov.portalTopLayer) {
+        ov.portalTopLayer.transform = CATransform3DIdentity;
+        ov.portalTopLayer.bounds = CGRectMake(0.0, 0.0, playerW, playerH);
+        ov.portalTopLayer.position = CGPointMake(playerMidX, topCenterY);
     }
 
     CGFloat effectiveH = MAX(1.0, pMaxY - py);
     CGFloat mirrorCenterY = effectiveH - playerH * 0.5 - 2.0;
-    if (self.portalBottom) {
-        self.portalBottom.bounds = CGRectMake(0.0, 0.0, playerW, playerH);
-        self.portalBottom.center = CGPointMake(playerMidX, mirrorCenterY);
-        self.portalBottom.transform = CGAffineTransformMakeScale(1.0, -1.0);
-    } else if (self.portalBottomLayer) {
-        self.portalBottomLayer.bounds = CGRectMake(0.0, 0.0, playerW, playerH);
-        self.portalBottomLayer.position = CGPointMake(playerMidX, mirrorCenterY);
-        self.portalBottomLayer.transform = CATransform3DMakeScale(1.0, -1.0, 1.0);
+    if (ov.portalBottom) {
+        ov.portalBottom.bounds = CGRectMake(0.0, 0.0, playerW, playerH);
+        ov.portalBottom.center = CGPointMake(playerMidX, mirrorCenterY);
+        ov.portalBottom.transform = CGAffineTransformMakeScale(1.0, -1.0);
+    } else if (ov.portalBottomLayer) {
+        ov.portalBottomLayer.bounds = CGRectMake(0.0, 0.0, playerW, playerH);
+        ov.portalBottomLayer.position = CGPointMake(playerMidX, mirrorCenterY);
+        ov.portalBottomLayer.transform = CATransform3DMakeScale(1.0, -1.0, 1.0);
     }
 
     [CATransaction commit];
 }
 
+- (void)syncNowForTabBar:(UIView *)tabBar {
+    UIWindow *win = (tabBar && tabBar.window) ? tabBar.window : LGFKeyWindow();
+    if (!win) return;
+
+    if (tabBar) {
+        [self noteTabBarSeen:tabBar];
+        [self hideTikTokTabBarBackgrounds:tabBar];
+        LGFEnableProfileButtonGestures(tabBar);
+        if (!tabBar.hidden && tabBar.alpha >= 0.05) {
+            CGRect tbRect = [tabBar convertRect:tabBar.bounds toView:win];
+            CGFloat tbTop = CGRectGetMinY(tbRect);
+            CGFloat winH = win.bounds.size.height;
+            if (tbTop > winH * 0.55 && tbTop < winH - 10.0) {
+                gSettledEdge = tbTop;
+            }
+        }
+    }
+
+    CGFloat winH = win.bounds.size.height;
+    CGFloat edgeInWin = (gSettledEdge > 100.0 && gSettledEdge < winH - 10.0) ? gSettledEdge : (winH - 84.0);
+    NSArray<UIView *> *players = [self collectVisibleFeedPlayersInWindow:win];
+
+    BOOL didMove = NO;
+    for (UIView *player in players) {
+        UIView *cell = [self findEnclosingFeedCellForPlayer:player inWindow:win];
+        LGFCellBlurOverlay *ov = [gOverlayByPlayer objectForKey:player];
+        if (!ov) {
+            ov = [[LGFCellBlurOverlay alloc] initWithPlayer:player];
+            [gOverlayByPlayer setObject:ov forKey:player];
+        }
+        [self updateOverlay:ov
+                  forPlayer:player
+                       cell:cell
+                     tabBar:tabBar
+                   inWindow:win
+                  edgeInWin:edgeInWin
+              didMoveScroll:&didMove];
+    }
+    if (didMove) {
+        [self boostFpsForSeconds:0.6];
+    }
+}
+
 - (void)tick {
-    if ([UIApplication sharedApplication].applicationState != UIApplicationStateActive) return;
+    if ([UIApplication sharedApplication].applicationState != UIApplicationStateActive) {
+        [self setDisplayLinkPreferredFps:15.0f];
+        return;
+    }
 
     UIWindow *win = LGFKeyWindow();
     if (!win) return;
 
     CFTimeInterval now = CACurrentMediaTime();
-    if ((!self.cachedTabBar || self.cachedTabBar.window != win) && (now - self.lastTreeSearchTime >= 1.0)) {
-        self.lastTreeSearchTime = now;
+    if ((!self.cachedTabBar || self.cachedTabBar.window != win) && (now - self.lastTreeScanTime >= 0.8)) {
+        self.lastTreeScanTime = now;
+        [self searchViewTreeInWindow:win];
+    } else if (gAllPlayers.count == 0 && (now - self.lastTreeScanTime >= 0.9)) {
+        self.lastTreeScanTime = now;
         [self searchViewTreeInWindow:win];
     }
 
     UIView *tabBar = self.cachedTabBar;
-    UIView *player = [self pickActivePlayerInWindow:win];
-    if (player && (player != self.lastLaidOutPlayer ||
-                   !self.cachedFeedScrollView ||
-                   self.cachedFeedScrollView.window != win ||
-                   self.cachedFeedScrollView.hidden ||
-                   self.cachedFeedScrollView.alpha < 0.05)) {
-        UIScrollView *sv = [self findAncestorScrollViewForPlayer:player inWindow:win];
-        if (sv && sv != self.cachedFeedScrollView) {
-            self.cachedFeedScrollView = sv;
-            self.lastFeedOffsetY = sv.contentOffset.y;
-            self.scrollAccumDelta = 0.0;
+    if (tabBar && tabBar.window == win) {
+        if (now - self.lastBgHideTime >= 0.7) {
+            self.lastBgHideTime = now;
+            [self hideTikTokTabBarBackgrounds:tabBar];
+            LGFEnableProfileButtonGestures(tabBar);
         }
     }
 
-    UIScrollView *feedSV = self.cachedFeedScrollView;
-    BOOL feedAlive = (feedSV && feedSV.window == win && !feedSV.hidden && feedSV.alpha >= 0.05);
-
-    if (!feedAlive || !tabBar || tabBar.window != win) {
-        [self restoreHiddenBackgroundsAndHideOverlays];
-        return;
+    if (now - self.lastCleanupTime >= 1.2) {
+        self.lastCleanupTime = now;
+        [self cleanupStaleOverlaysInWindow:win];
     }
 
-    if (tabBar != self.lastHiddenTabBar || (now - self.lastBgHideTime >= 1.0)) {
-        self.lastHiddenTabBar = tabBar;
-        self.lastBgHideTime = now;
-        [self hideTikTokTabBarBackgrounds:tabBar];
-        LGFEnableProfileButtonGestures(tabBar);
+    // Notice: NEVER hide per-cell LGFCellBlurOverlays when tabBar hides (Comments, Settings, Profile)!
+    // Each overlay lives inside its own video cell below modals/sheets/pushed VCs, so keeping it
+    // live guarantees zero black flashes during open/close/swipe-back!
+    [self syncNowForTabBar:tabBar];
+
+    if (now < self.lastHighFpsUntil) {
+        [self setDisplayLinkPreferredFps:60.0f];
+    } else {
+        [self setDisplayLinkPreferredFps:30.0f];
     }
-
-    if (tabBar.hidden || tabBar.alpha < 0.01) {
-        if (!self.outerHost.hidden) {
-            self.outerHost.hidden = YES;
-        }
-        self.outerHost.alpha = 0.0;
-        self.lastLayoutApplied = NO;
-        return;
-    }
-
-    self.outerHost.alpha = tabBar.alpha;
-
-    // Handle Instagram-style compact hotbar on feed scroll (expands ONLY on scroll UP)
-    if (LGFCompactOnScrollEnabled()) {
-        CGFloat offY = feedSV.contentOffset.y;
-        CGFloat dy = offY - self.lastFeedOffsetY;
-        self.lastFeedOffsetY = offY;
-
-        if (fabs(dy) > win.bounds.size.height * 1.5) {
-            self.scrollAccumDelta = 0.0;
-        } else if (dy > 0.5) {
-            if (self.scrollAccumDelta < 0.0) self.scrollAccumDelta = 0.0;
-            self.scrollAccumDelta += dy;
-            if (self.scrollAccumDelta >= 12.0) {
-                [self setTabBarCompact:YES tabBar:tabBar animated:YES forceReapply:NO];
-            }
-        } else if (dy < -0.5) {
-            if (self.scrollAccumDelta > 0.0) self.scrollAccumDelta = 0.0;
-            self.scrollAccumDelta += dy;
-            if (self.scrollAccumDelta <= -12.0) {
-                [self setTabBarCompact:NO tabBar:tabBar animated:YES forceReapply:NO];
-            }
-        }
-    } else if (self.isCompactMode) {
-        self.scrollAccumDelta = 0.0;
-        [self setTabBarCompact:NO tabBar:tabBar animated:YES forceReapply:NO];
-    }
-
-    if (!player || player.window != win || player.hidden || player.alpha < 0.05) {
-        return;
-    }
-
-    [self updateLayoutForTabBar:tabBar player:player inWindow:win];
 }
 
 @end
 
 // ============================================================================
-// GTok Glass Enforcement & GTok Settings Toggle UI
+// GTok Glass Enforcement (100% Native Hotbar Size & Button Layout)
 // ============================================================================
 
 static void LGFEnforceGTokGlassStyle(UIView *tabBar) {
     if (!tabBar || gApplyingGTokStyle) return;
     gApplyingGTokStyle = YES;
     LGFResolveGTokSymbols();
-
-    LGFEdgeBlurManager *mgr = [LGFEdgeBlurManager shared];
-    BOOL wasCompact = mgr.isCompactMode;
-    BOOL animActive = (CACurrentMediaTime() < mgr.compactAnimEndTime);
-
-    if (wasCompact && !animActive) {
-        [mgr setTabBarCompact:NO tabBar:tabBar animated:NO forceReapply:YES];
-    }
 
     if (gGTokOrganizerLayout) {
         gGTokOrganizerLayout(tabBar);
@@ -2090,11 +2256,14 @@ static void LGFEnforceGTokGlassStyle(UIView *tabBar) {
         gGTokGlassApply(tabBar);
     }
 
-    if (!wasCompact) {
-        [mgr recordNormalTabBarGeometry:tabBar];
-    } else if (!animActive) {
-        [mgr recordNormalTabBarGeometry:tabBar];
-        [mgr setTabBarCompact:YES tabBar:tabBar animated:NO forceReapply:YES];
+    // If GTok skipped applying (e.g. cached hash or mid-transition reset), ensure glass matches cached snapshot
+    UIView *chrome = LGFFindLiquidGlassChromeView(tabBar);
+    if ([chrome isKindOfClass:[UIVisualEffectView class]]) {
+        UIVisualEffectView *gv = (UIVisualEffectView *)chrome;
+        if (gHasCachedGTokGlass && gCachedGTokEffect && gv.effect == nil) {
+            LGFApplyGlassPropertiesToEffectView(gv, nil);
+        }
+        LGFCaptureGTokGlassSnapshot(tabBar);
     }
 
     gApplyingGTokStyle = NO;
@@ -2103,7 +2272,7 @@ static void LGFEnforceGTokGlassStyle(UIView *tabBar) {
 static void LGFScheduleDeferredGTokEnforce(UIView *tabBar) {
     if (!tabBar) return;
     CFTimeInterval now = CACurrentMediaTime();
-    if (now - gLastDeferredGTokTime < 0.04) return;
+    if (now - gLastDeferredGTokTime < 0.03) return;
     gLastDeferredGTokTime = now;
 
     __weak UIView *weakTabBar = tabBar;
@@ -2113,7 +2282,7 @@ static void LGFScheduleDeferredGTokEnforce(UIView *tabBar) {
         LGFEnforceGTokGlassStyle(tb);
         [[LGFEdgeBlurManager shared] syncNowForTabBar:tb];
     });
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.08 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.06 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         UIView *tb = weakTabBar;
         if (!tb || !tb.window) return;
         LGFEnforceGTokGlassStyle(tb);
@@ -2121,141 +2290,8 @@ static void LGFScheduleDeferredGTokEnforce(UIView *tabBar) {
     });
 }
 
-@interface LGFSettingsSwitchHandler : NSObject
-+ (instancetype)shared;
-- (void)onCompactSwitchChanged:(UISwitch *)sender;
-@end
-
-@implementation LGFSettingsSwitchHandler
-
-+ (instancetype)shared {
-    static LGFSettingsSwitchHandler *inst = nil;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        inst = [LGFSettingsSwitchHandler new];
-    });
-    return inst;
-}
-
-- (void)onCompactSwitchChanged:(UISwitch *)sender {
-    BOOL on = sender.isOn;
-    [[NSUserDefaults standardUserDefaults] setBool:on forKey:kLGFCompactOnScrollKey];
-    [[NSUserDefaults standardUserDefaults] synchronize];
-
-    for (UISwitch *sw in gSettingsSwitches.allObjects) {
-        if (sw != sender && sw.isOn != on) {
-            [sw setOn:on animated:YES];
-        }
-    }
-    [[LGFEdgeBlurManager shared] onCompactSettingChanged];
-}
-
-@end
-
-static UITableView *LGFFindTableViewInVC(UIViewController *vc) {
-    if (!vc) return nil;
-    if ([vc isKindOfClass:[UITableViewController class]]) {
-        return ((UITableViewController *)vc).tableView;
-    }
-    if (!vc.isViewLoaded || !vc.view) return nil;
-
-    NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:vc.view];
-    NSInteger visited = 0;
-    while (stack.count > 0 && visited < 60) {
-        UIView *v = stack.lastObject;
-        [stack removeLastObject];
-        visited++;
-        if ([v isKindOfClass:[UITableView class]]) {
-            return (UITableView *)v;
-        }
-        for (UIView *sub in v.subviews) {
-            [stack addObject:sub];
-        }
-    }
-    return nil;
-}
-
-static void LGFAttachCompactToggleToVC(UIViewController *vc) {
-    UITableView *tv = LGFFindTableViewInVC(vc);
-    if (!tv) return;
-
-    CGFloat tvW = MAX(tv.bounds.size.width, 320.0);
-    UIView *existingContainer = objc_getAssociatedObject(tv, kLGFSettingsCardAttachedKey);
-    if (existingContainer) {
-        if (fabs(existingContainer.frame.size.width - tvW) > 1.0) {
-            CGRect f = existingContainer.frame;
-            f.size.width = tvW;
-            existingContainer.frame = f;
-        }
-        if (tv.tableFooterView != existingContainer) {
-            tv.tableFooterView = existingContainer;
-        }
-        return;
-    }
-
-    UIView *origFooter = tv.tableFooterView;
-    CGFloat origH = (origFooter && origFooter != existingContainer) ? origFooter.frame.size.height : 0.0;
-    CGFloat cardHeight = 76.0;
-    CGFloat topMargin = (origH > 0.0) ? 10.0 : 8.0;
-    CGFloat bottomMargin = 24.0;
-    CGFloat totalHeight = origH + topMargin + cardHeight + bottomMargin;
-
-    UIView *container = [[UIView alloc] initWithFrame:CGRectMake(0.0, 0.0, tvW, totalHeight)];
-    container.backgroundColor = [UIColor clearColor];
-    container.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-
-    if (origFooter && origH > 0.0) {
-        tv.tableFooterView = nil;
-        origFooter.frame = CGRectMake(0.0, 0.0, tvW, origH);
-        origFooter.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-        [container addSubview:origFooter];
-    }
-
-    UIView *card = [[UIView alloc] initWithFrame:CGRectMake(16.0, origH + topMargin, tvW - 32.0, cardHeight)];
-    card.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
-    card.layer.cornerRadius = 14.0;
-    card.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-    [container addSubview:card];
-
-    UISwitch *sw = [[UISwitch alloc] initWithFrame:CGRectZero];
-    [sw sizeToFit];
-    CGSize swSize = sw.bounds.size;
-    sw.frame = CGRectMake(card.bounds.size.width - swSize.width - 14.0,
-                          (cardHeight - swSize.height) * 0.5,
-                          swSize.width,
-                          swSize.height);
-    sw.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
-    sw.onTintColor = [UIColor colorWithRed:254.0/255.0 green:44.0/255.0 blue:85.0/255.0 alpha:1.0];
-    sw.on = LGFCompactOnScrollEnabled();
-    [sw addTarget:[LGFSettingsSwitchHandler shared]
-           action:@selector(onCompactSwitchChanged:)
- forControlEvents:UIControlEventValueChanged];
-    [gSettingsSwitches addObject:sw];
-    [card addSubview:sw];
-
-    CGFloat textMaxW = MAX(120.0, card.bounds.size.width - swSize.width - 40.0);
-
-    UILabel *titleLbl = [[UILabel alloc] initWithFrame:CGRectMake(14.0, 12.0, textMaxW, 20.0)];
-    titleLbl.text = @"Компактный хотбар при листании";
-    titleLbl.font = [UIFont systemFontOfSize:15.0 weight:UIFontWeightSemibold];
-    titleLbl.textColor = [UIColor labelColor];
-    titleLbl.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-    [card addSubview:titleLbl];
-
-    UILabel *subLbl = [[UILabel alloc] initWithFrame:CGRectMake(14.0, 34.0, textMaxW, 32.0)];
-    subLbl.text = @"Уменьшать панель при листании вниз и возвращать при листании вверх";
-    subLbl.font = [UIFont systemFontOfSize:12.0 weight:UIFontWeightRegular];
-    subLbl.textColor = [UIColor secondaryLabelColor];
-    subLbl.numberOfLines = 2;
-    subLbl.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-    [card addSubview:subLbl];
-
-    objc_setAssociatedObject(tv, kLGFSettingsCardAttachedKey, container, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    tv.tableFooterView = container;
-}
-
 // ============================================================================
-// Notification Listener for TikTok Native Scrubbing
+// Notification Listener (App Lifecycle + TikTok Native Scrubbing)
 // ============================================================================
 
 @interface LGFNotificationListener : NSObject
@@ -2276,9 +2312,24 @@ static void LGFAttachCompactToggleToVC(UIViewController *vc) {
 
 - (void)registerObservers {
     NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+    [nc addObserver:self selector:@selector(onBecomeActive:) name:UIApplicationDidBecomeActiveNotification object:nil];
+    [nc addObserver:self selector:@selector(onEnterBg:) name:UIApplicationWillResignActiveNotification object:nil];
+    [nc addObserver:self selector:@selector(onEnterBg:) name:UIApplicationDidEnterBackgroundNotification object:nil];
     [nc addObserver:self selector:@selector(onScrubStart:) name:@"TTKFeedProgressSliderTouchWillStart" object:nil];
     [nc addObserver:self selector:@selector(onScrubStart:) name:@"TTKFeedProgressSliderTouchBegan" object:nil];
     [nc addObserver:self selector:@selector(onSlidingStatusChanged:) name:@"TTKAutoScrollCellProgressBarSlidingStatusChanged" object:nil];
+}
+
+- (void)onBecomeActive:(NSNotification *)note {
+    LGFEdgeBlurManager *mgr = [LGFEdgeBlurManager shared];
+    if (mgr.displayLink) mgr.displayLink.paused = NO;
+    [mgr invalidateAllLayouts];
+    [mgr boostFpsForSeconds:1.0];
+}
+
+- (void)onEnterBg:(NSNotification *)note {
+    LGFEdgeBlurManager *mgr = [LGFEdgeBlurManager shared];
+    if (mgr.displayLink) mgr.displayLink.paused = YES;
 }
 
 - (void)onScrubStart:(NSNotification *)note {
@@ -2332,28 +2383,25 @@ static Method LGFFindOwnMethod(Class cls, SEL sel) {
 }
 
 static void LGFHookVoidMethod(Class cls, SEL sel, void (^postHook)(id selfObj)) {
-    if (!cls || !sel || !postHook) return;
+    if (!cls || !sel || !postHook || !class_getInstanceMethod(cls, sel)) return;
     Method ownMethod = LGFFindOwnMethod(cls, sel);
     void (^copiedHook)(id) = [postHook copy];
 
     if (ownMethod) {
         IMP origIMP = method_getImplementation(ownMethod);
         id block = ^(__unsafe_unretained id selfObj) {
-            if (origIMP) {
-                ((void (*)(id, SEL))origIMP)(selfObj, sel);
-            }
+            if (origIMP) ((void (*)(id, SEL))origIMP)(selfObj, sel);
             copiedHook(selfObj);
         };
         method_setImplementation(ownMethod, imp_implementationWithBlock(block));
     } else {
         Class superCls = class_getSuperclass(cls);
         Method superMethod = superCls ? class_getInstanceMethod(superCls, sel) : NULL;
-        const char *types = superMethod ? method_getTypeEncoding(superMethod) : "v@:";
+        if (!superCls || !superMethod) return;
+        const char *types = method_getTypeEncoding(superMethod) ?: "v@:";
         id block = ^(__unsafe_unretained id selfObj) {
-            if (superCls) {
-                struct objc_super sup = { selfObj, superCls };
-                ((void (*)(struct objc_super *, SEL))objc_msgSendSuper)(&sup, sel);
-            }
+            struct objc_super sup = { selfObj, superCls };
+            ((void (*)(struct objc_super *, SEL))objc_msgSendSuper)(&sup, sel);
             copiedHook(selfObj);
         };
         class_addMethod(cls, sel, imp_implementationWithBlock(block), types);
@@ -2361,28 +2409,25 @@ static void LGFHookVoidMethod(Class cls, SEL sel, void (^postHook)(id selfObj)) 
 }
 
 static void LGFHookBoolMethod(Class cls, SEL sel, void (^postHook)(id selfObj, BOOL arg)) {
-    if (!cls || !sel || !postHook) return;
+    if (!cls || !sel || !postHook || !class_getInstanceMethod(cls, sel)) return;
     Method ownMethod = LGFFindOwnMethod(cls, sel);
     void (^copiedHook)(id, BOOL) = [postHook copy];
 
     if (ownMethod) {
         IMP origIMP = method_getImplementation(ownMethod);
         id block = ^(__unsafe_unretained id selfObj, BOOL arg) {
-            if (origIMP) {
-                ((void (*)(id, SEL, BOOL))origIMP)(selfObj, sel, arg);
-            }
+            if (origIMP) ((void (*)(id, SEL, BOOL))origIMP)(selfObj, sel, arg);
             copiedHook(selfObj, arg);
         };
         method_setImplementation(ownMethod, imp_implementationWithBlock(block));
     } else {
         Class superCls = class_getSuperclass(cls);
         Method superMethod = superCls ? class_getInstanceMethod(superCls, sel) : NULL;
-        const char *types = superMethod ? method_getTypeEncoding(superMethod) : "v@:B";
+        if (!superCls || !superMethod) return;
+        const char *types = method_getTypeEncoding(superMethod) ?: "v@:B";
         id block = ^(__unsafe_unretained id selfObj, BOOL arg) {
-            if (superCls) {
-                struct objc_super sup = { selfObj, superCls };
-                ((void (*)(struct objc_super *, SEL, BOOL))objc_msgSendSuper)(&sup, sel, arg);
-            }
+            struct objc_super sup = { selfObj, superCls };
+            ((void (*)(struct objc_super *, SEL, BOOL))objc_msgSendSuper)(&sup, sel, arg);
             copiedHook(selfObj, arg);
         };
         class_addMethod(cls, sel, imp_implementationWithBlock(block), types);
@@ -2390,28 +2435,25 @@ static void LGFHookBoolMethod(Class cls, SEL sel, void (^postHook)(id selfObj, B
 }
 
 static void LGFHookDoubleMethod(Class cls, SEL sel, void (^postHook)(id selfObj, CGFloat arg)) {
-    if (!cls || !sel || !postHook) return;
+    if (!cls || !sel || !postHook || !class_getInstanceMethod(cls, sel)) return;
     Method ownMethod = LGFFindOwnMethod(cls, sel);
     void (^copiedHook)(id, CGFloat) = [postHook copy];
 
     if (ownMethod) {
         IMP origIMP = method_getImplementation(ownMethod);
         id block = ^(__unsafe_unretained id selfObj, CGFloat arg) {
-            if (origIMP) {
-                ((void (*)(id, SEL, CGFloat))origIMP)(selfObj, sel, arg);
-            }
+            if (origIMP) ((void (*)(id, SEL, CGFloat))origIMP)(selfObj, sel, arg);
             copiedHook(selfObj, arg);
         };
         method_setImplementation(ownMethod, imp_implementationWithBlock(block));
     } else {
         Class superCls = class_getSuperclass(cls);
         Method superMethod = superCls ? class_getInstanceMethod(superCls, sel) : NULL;
-        const char *types = superMethod ? method_getTypeEncoding(superMethod) : "v@:d";
+        if (!superCls || !superMethod) return;
+        const char *types = method_getTypeEncoding(superMethod) ?: "v@:d";
         id block = ^(__unsafe_unretained id selfObj, CGFloat arg) {
-            if (superCls) {
-                struct objc_super sup = { selfObj, superCls };
-                ((void (*)(struct objc_super *, SEL, CGFloat))objc_msgSendSuper)(&sup, sel, arg);
-            }
+            struct objc_super sup = { selfObj, superCls };
+            ((void (*)(struct objc_super *, SEL, CGFloat))objc_msgSendSuper)(&sup, sel, arg);
             copiedHook(selfObj, arg);
         };
         class_addMethod(cls, sel, imp_implementationWithBlock(block), types);
@@ -2419,28 +2461,51 @@ static void LGFHookDoubleMethod(Class cls, SEL sel, void (^postHook)(id selfObj,
 }
 
 static void LGFHookIntMethod(Class cls, SEL sel, void (^postHook)(id selfObj, NSInteger arg)) {
-    if (!cls || !sel || !postHook) return;
+    if (!cls || !sel || !postHook || !class_getInstanceMethod(cls, sel)) return;
     Method ownMethod = LGFFindOwnMethod(cls, sel);
     void (^copiedHook)(id, NSInteger) = [postHook copy];
 
     if (ownMethod) {
         IMP origIMP = method_getImplementation(ownMethod);
         id block = ^(__unsafe_unretained id selfObj, NSInteger arg) {
-            if (origIMP) {
-                ((void (*)(id, SEL, NSInteger))origIMP)(selfObj, sel, arg);
-            }
+            if (origIMP) ((void (*)(id, SEL, NSInteger))origIMP)(selfObj, sel, arg);
             copiedHook(selfObj, arg);
         };
         method_setImplementation(ownMethod, imp_implementationWithBlock(block));
     } else {
         Class superCls = class_getSuperclass(cls);
         Method superMethod = superCls ? class_getInstanceMethod(superCls, sel) : NULL;
-        const char *types = superMethod ? method_getTypeEncoding(superMethod) : "v@:q";
+        if (!superCls || !superMethod) return;
+        const char *types = method_getTypeEncoding(superMethod) ?: "v@:q";
         id block = ^(__unsafe_unretained id selfObj, NSInteger arg) {
-            if (superCls) {
-                struct objc_super sup = { selfObj, superCls };
-                ((void (*)(struct objc_super *, SEL, NSInteger))objc_msgSendSuper)(&sup, sel, arg);
-            }
+            struct objc_super sup = { selfObj, superCls };
+            ((void (*)(struct objc_super *, SEL, NSInteger))objc_msgSendSuper)(&sup, sel, arg);
+            copiedHook(selfObj, arg);
+        };
+        class_addMethod(cls, sel, imp_implementationWithBlock(block), types);
+    }
+}
+
+static void LGFHookObjArgMethod(Class cls, SEL sel, void (^postHook)(id selfObj, id arg)) {
+    if (!cls || !sel || !postHook || !class_getInstanceMethod(cls, sel)) return;
+    Method ownMethod = LGFFindOwnMethod(cls, sel);
+    void (^copiedHook)(id, id) = [postHook copy];
+
+    if (ownMethod) {
+        IMP origIMP = method_getImplementation(ownMethod);
+        id block = ^(__unsafe_unretained id selfObj, __unsafe_unretained id arg) {
+            if (origIMP) ((void (*)(id, SEL, id))origIMP)(selfObj, sel, arg);
+            copiedHook(selfObj, arg);
+        };
+        method_setImplementation(ownMethod, imp_implementationWithBlock(block));
+    } else {
+        Class superCls = class_getSuperclass(cls);
+        Method superMethod = superCls ? class_getInstanceMethod(superCls, sel) : NULL;
+        if (!superCls || !superMethod) return;
+        const char *types = method_getTypeEncoding(superMethod) ?: "v@:@";
+        id block = ^(__unsafe_unretained id selfObj, __unsafe_unretained id arg) {
+            struct objc_super sup = { selfObj, superCls };
+            ((void (*)(struct objc_super *, SEL, id))objc_msgSendSuper)(&sup, sel, arg);
             copiedHook(selfObj, arg);
         };
         class_addMethod(cls, sel, imp_implementationWithBlock(block), types);
@@ -2448,7 +2513,7 @@ static void LGFHookIntMethod(Class cls, SEL sel, void (^postHook)(id selfObj, NS
 }
 
 static void LGFHookObjectMethod(Class cls, SEL sel, id (^wrapper)(id selfObj, id origRet)) {
-    if (!cls || !sel || !wrapper) return;
+    if (!cls || !sel || !wrapper || !class_getInstanceMethod(cls, sel)) return;
     Method ownMethod = LGFFindOwnMethod(cls, sel);
     id (^copiedWrapper)(id, id) = [wrapper copy];
 
@@ -2462,13 +2527,11 @@ static void LGFHookObjectMethod(Class cls, SEL sel, id (^wrapper)(id selfObj, id
     } else {
         Class superCls = class_getSuperclass(cls);
         Method superMethod = superCls ? class_getInstanceMethod(superCls, sel) : NULL;
-        const char *types = superMethod ? method_getTypeEncoding(superMethod) : "@@:";
+        if (!superCls || !superMethod) return;
+        const char *types = method_getTypeEncoding(superMethod) ?: "@@:";
         id block = ^id(__unsafe_unretained id selfObj) {
-            id origRet = nil;
-            if (superCls && superMethod) {
-                struct objc_super sup = { selfObj, superCls };
-                origRet = ((id (*)(struct objc_super *, SEL))objc_msgSendSuper)(&sup, sel);
-            }
+            struct objc_super sup = { selfObj, superCls };
+            id origRet = ((id (*)(struct objc_super *, SEL))objc_msgSendSuper)(&sup, sel);
             return copiedWrapper(selfObj, origRet);
         };
         class_addMethod(cls, sel, imp_implementationWithBlock(block), types);
@@ -2479,7 +2542,7 @@ static void LGFHookObjectPrePostMethod(Class cls,
                                        SEL sel,
                                        void (^preHook)(id selfObj),
                                        id (^postHook)(id selfObj, id origRet)) {
-    if (!cls || !sel) return;
+    if (!cls || !sel || !class_getInstanceMethod(cls, sel)) return;
     Method ownMethod = LGFFindOwnMethod(cls, sel);
     void (^copiedPre)(id) = [preHook copy];
     id (^copiedPost)(id, id) = [postHook copy];
@@ -2495,14 +2558,12 @@ static void LGFHookObjectPrePostMethod(Class cls,
     } else {
         Class superCls = class_getSuperclass(cls);
         Method superMethod = superCls ? class_getInstanceMethod(superCls, sel) : NULL;
-        const char *types = superMethod ? method_getTypeEncoding(superMethod) : "@@:";
+        if (!superCls || !superMethod) return;
+        const char *types = method_getTypeEncoding(superMethod) ?: "@@:";
         id block = ^id(__unsafe_unretained id selfObj) {
             if (copiedPre) copiedPre(selfObj);
-            id origRet = nil;
-            if (superCls && superMethod) {
-                struct objc_super sup = { selfObj, superCls };
-                origRet = ((id (*)(struct objc_super *, SEL))objc_msgSendSuper)(&sup, sel);
-            }
+            struct objc_super sup = { selfObj, superCls };
+            id origRet = ((id (*)(struct objc_super *, SEL))objc_msgSendSuper)(&sup, sel);
             return copiedPost ? copiedPost(selfObj, origRet) : origRet;
         };
         class_addMethod(cls, sel, imp_implementationWithBlock(block), types);
@@ -2513,7 +2574,7 @@ static void LGFHookObjectWithBoolPrePostMethod(Class cls,
                                                SEL sel,
                                                void (^preHook)(id selfObj, BOOL arg),
                                                id (^postHook)(id selfObj, BOOL arg, id origRet)) {
-    if (!cls || !sel) return;
+    if (!cls || !sel || !class_getInstanceMethod(cls, sel)) return;
     Method ownMethod = LGFFindOwnMethod(cls, sel);
     void (^copiedPre)(id, BOOL) = [preHook copy];
     id (^copiedPost)(id, BOOL, id) = [postHook copy];
@@ -2529,14 +2590,12 @@ static void LGFHookObjectWithBoolPrePostMethod(Class cls,
     } else {
         Class superCls = class_getSuperclass(cls);
         Method superMethod = superCls ? class_getInstanceMethod(superCls, sel) : NULL;
-        const char *types = superMethod ? method_getTypeEncoding(superMethod) : "@@:B";
+        if (!superCls || !superMethod) return;
+        const char *types = method_getTypeEncoding(superMethod) ?: "@@:B";
         id block = ^id(__unsafe_unretained id selfObj, BOOL arg) {
             if (copiedPre) copiedPre(selfObj, arg);
-            id origRet = nil;
-            if (superCls && superMethod) {
-                struct objc_super sup = { selfObj, superCls };
-                origRet = ((id (*)(struct objc_super *, SEL, BOOL))objc_msgSendSuper)(&sup, sel, arg);
-            }
+            struct objc_super sup = { selfObj, superCls };
+            id origRet = ((id (*)(struct objc_super *, SEL, BOOL))objc_msgSendSuper)(&sup, sel, arg);
             return copiedPost ? copiedPost(selfObj, arg, origRet) : origRet;
         };
         class_addMethod(cls, sel, imp_implementationWithBlock(block), types);
@@ -2544,7 +2603,7 @@ static void LGFHookObjectWithBoolPrePostMethod(Class cls,
 }
 
 static void LGFHookBoolReturnMethod(Class cls, SEL sel, BOOL (^wrapper)(id selfObj, BOOL origRet)) {
-    if (!cls || !sel || !wrapper) return;
+    if (!cls || !sel || !wrapper || !class_getInstanceMethod(cls, sel)) return;
     Method ownMethod = LGFFindOwnMethod(cls, sel);
     BOOL (^copiedWrapper)(id, BOOL) = [wrapper copy];
 
@@ -2558,13 +2617,11 @@ static void LGFHookBoolReturnMethod(Class cls, SEL sel, BOOL (^wrapper)(id selfO
     } else {
         Class superCls = class_getSuperclass(cls);
         Method superMethod = superCls ? class_getInstanceMethod(superCls, sel) : NULL;
-        const char *types = superMethod ? method_getTypeEncoding(superMethod) : "B@:";
+        if (!superCls || !superMethod) return;
+        const char *types = method_getTypeEncoding(superMethod) ?: "B@:";
         id block = ^BOOL(__unsafe_unretained id selfObj) {
-            BOOL origRet = NO;
-            if (superCls && superMethod) {
-                struct objc_super sup = { selfObj, superCls };
-                origRet = ((BOOL (*)(struct objc_super *, SEL))objc_msgSendSuper)(&sup, sel);
-            }
+            struct objc_super sup = { selfObj, superCls };
+            BOOL origRet = ((BOOL (*)(struct objc_super *, SEL))objc_msgSendSuper)(&sup, sel);
             return copiedWrapper(selfObj, origRet);
         };
         class_addMethod(cls, sel, imp_implementationWithBlock(block), types);
@@ -2572,7 +2629,7 @@ static void LGFHookBoolReturnMethod(Class cls, SEL sel, BOOL (^wrapper)(id selfO
 }
 
 static void LGFHookBoolReturnObjArgMethod(Class cls, SEL sel, BOOL (^wrapper)(id selfObj, id arg, BOOL origRet)) {
-    if (!cls || !sel || !wrapper) return;
+    if (!cls || !sel || !wrapper || !class_getInstanceMethod(cls, sel)) return;
     Method ownMethod = LGFFindOwnMethod(cls, sel);
     BOOL (^copiedWrapper)(id, id, BOOL) = [wrapper copy];
 
@@ -2586,13 +2643,11 @@ static void LGFHookBoolReturnObjArgMethod(Class cls, SEL sel, BOOL (^wrapper)(id
     } else {
         Class superCls = class_getSuperclass(cls);
         Method superMethod = superCls ? class_getInstanceMethod(superCls, sel) : NULL;
-        const char *types = superMethod ? method_getTypeEncoding(superMethod) : "B@:@";
+        if (!superCls || !superMethod) return;
+        const char *types = method_getTypeEncoding(superMethod) ?: "B@:@";
         id block = ^BOOL(__unsafe_unretained id selfObj, __unsafe_unretained id arg) {
-            BOOL origRet = NO;
-            if (superCls && superMethod) {
-                struct objc_super sup = { selfObj, superCls };
-                origRet = ((BOOL (*)(struct objc_super *, SEL, id))objc_msgSendSuper)(&sup, sel, arg);
-            }
+            struct objc_super sup = { selfObj, superCls };
+            BOOL origRet = ((BOOL (*)(struct objc_super *, SEL, id))objc_msgSendSuper)(&sup, sel, arg);
             return copiedWrapper(selfObj, arg, origRet);
         };
         class_addMethod(cls, sel, imp_implementationWithBlock(block), types);
@@ -2616,6 +2671,15 @@ static void lgf_UIWindow_sendEvent(UIWindow *self, SEL _cmd, UIEvent *event) {
     if (touches.count == 0) return;
 
     LGFEdgeBlurManager *mgr = [LGFEdgeBlurManager shared];
+    [mgr boostFpsForSeconds:0.75];
+
+    for (UITouch *t in touches) {
+        if (t.phase == UITouchPhaseMoved) {
+            gLastTouchMoveTime = CACurrentMediaTime();
+            break;
+        }
+    }
+
     UIView *tabBar = mgr.cachedTabBar;
     BOOL tabBarVisible = (tabBar && tabBar.window == self && !tabBar.hidden && tabBar.alpha >= 0.05);
     BOOL hasBars = (gTrackedProgressBars.count > 0);
@@ -2650,6 +2714,9 @@ static void lgf_UIWindow_sendEvent(UIWindow *self, SEL _cmd, UIEvent *event) {
             }
             case UITouchPhaseMoved:
             case UITouchPhaseStationary: {
+                if (touch.phase == UITouchPhaseMoved) {
+                    gLastTouchMoveTime = CACurrentMediaTime();
+                }
                 if (!hasBars) break;
                 if ([gCandidateScrubTouches containsObject:touch] || [gActiveScrubTouches containsObject:touch]) {
                     NSValue *startVal = objc_getAssociatedObject(touch, kTouchStartPtKey);
@@ -2679,7 +2746,7 @@ static void lgf_UIWindow_sendEvent(UIWindow *self, SEL _cmd, UIEvent *event) {
                     if (profileBtn) {
                         CGRect profileRect = [profileBtn convertRect:profileBtn.bounds toView:self];
                         CGPoint pt = [touch locationInView:self];
-                        if (CGRectContainsPoint(CGRectInset(profileRect, -6.0, -6.0), pt)) {
+                        if (CGRectContainsPoint(CGRectInset(profileRect, -8.0, -8.0), pt)) {
                             CFTimeInterval tapTime = CACurrentMediaTime();
                             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.06 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                                 if (gLastProfileDoubleTapTime < tapTime - 0.05) {
@@ -2732,7 +2799,8 @@ static void LGFInit(void) {
         LGFInitCachedClasses();
         [[NSUserDefaults standardUserDefaults] setBool:NO forKey:@"GTokForceProgressBar"];
 
-        // 1. TTKTabBar + TTKFakeTabBar hooks: keep GTok Liquid Glass applied & blur synced without flicker
+        // 1. TTKTabBar + TTKFakeTabBar + TTKTabBarController hooks:
+        //    Keep custom GTok Liquid Glass & transparent background across ALL menus & transitions
         Class tabCls = gClsTTKTabBar ?: [UITabBar class];
         LGFHookVoidMethod(tabCls, @selector(didMoveToWindow), ^(id selfObj) {
             UIView *v = (UIView *)selfObj;
@@ -2740,17 +2808,18 @@ static void LGFInit(void) {
                 [[LGFEdgeBlurManager shared] noteTabBarSeen:v];
                 LGFEnableProfileButtonGestures(v);
                 LGFEnforceGTokGlassStyle(v);
+                [[LGFEdgeBlurManager shared] hideTikTokTabBarBackgrounds:v];
                 LGFScheduleDeferredGTokEnforce(v);
-                [[LGFEdgeBlurManager shared] syncNowForTabBar:v];
             }
         });
 
         LGFHookVoidMethod(tabCls, @selector(layoutSubviews), ^(id selfObj) {
             UIView *v = (UIView *)selfObj;
             if (v.window) {
+                [[LGFEdgeBlurManager shared] noteTabBarSeen:v];
                 LGFEnableProfileButtonGestures(v);
                 LGFEnforceGTokGlassStyle(v);
-                [[LGFEdgeBlurManager shared] syncNowForTabBar:v];
+                [[LGFEdgeBlurManager shared] hideTikTokTabBarBackgrounds:v];
             }
         });
 
@@ -2758,16 +2827,28 @@ static void LGFInit(void) {
             UIView *v = (UIView *)selfObj;
             if (v.window) {
                 LGFEnforceGTokGlassStyle(v);
-                [[LGFEdgeBlurManager shared] syncNowForTabBar:v];
+                [[LGFEdgeBlurManager shared] hideTikTokTabBarBackgrounds:v];
             }
+        });
+
+        LGFHookObjArgMethod(tabCls, NSSelectorFromString(@"updateBackgroundColor:"), ^(id selfObj, id arg) {
+            UIView *v = (UIView *)selfObj;
+            [[LGFEdgeBlurManager shared] hideTikTokTabBarBackgrounds:v];
+            LGFEnforceGTokGlassStyle(v);
+        });
+
+        LGFHookDoubleMethod(tabCls, NSSelectorFromString(@"updateBackgroundAlpha:"), ^(id selfObj, CGFloat arg) {
+            UIView *v = (UIView *)selfObj;
+            [[LGFEdgeBlurManager shared] hideTikTokTabBarBackgrounds:v];
+            LGFEnforceGTokGlassStyle(v);
         });
 
         LGFHookBoolMethod(tabCls, @selector(setHidden:), ^(id selfObj, BOOL hidden) {
             UIView *v = (UIView *)selfObj;
             if (!hidden && v.window) {
                 LGFEnforceGTokGlassStyle(v);
+                [[LGFEdgeBlurManager shared] hideTikTokTabBarBackgrounds:v];
                 LGFScheduleDeferredGTokEnforce(v);
-                [[LGFEdgeBlurManager shared] syncNowForTabBar:v];
             }
         });
 
@@ -2775,7 +2856,7 @@ static void LGFInit(void) {
             UIView *v = (UIView *)selfObj;
             if (alpha >= 0.01 && v.window) {
                 LGFEnforceGTokGlassStyle(v);
-                [[LGFEdgeBlurManager shared] syncNowForTabBar:v];
+                [[LGFEdgeBlurManager shared] hideTikTokTabBarBackgrounds:v];
             }
         });
 
@@ -2799,8 +2880,8 @@ static void LGFInit(void) {
                     UIView *tb = [LGFEdgeBlurManager shared].cachedTabBar;
                     if (tb && tb.window) {
                         LGFEnforceGTokGlassStyle(tb);
+                        [[LGFEdgeBlurManager shared] hideTikTokTabBarBackgrounds:tb];
                         LGFScheduleDeferredGTokEnforce(tb);
-                        [[LGFEdgeBlurManager shared] syncNowForTabBar:tb];
                     }
                 }
             });
@@ -2810,7 +2891,7 @@ static void LGFInit(void) {
                     UIView *tb = [LGFEdgeBlurManager shared].cachedTabBar;
                     if (tb && tb.window) {
                         LGFEnforceGTokGlassStyle(tb);
-                        [[LGFEdgeBlurManager shared] syncNowForTabBar:tb];
+                        [[LGFEdgeBlurManager shared] hideTikTokTabBarBackgrounds:tb];
                     }
                 }
             });
@@ -2826,7 +2907,7 @@ static void LGFInit(void) {
                                        },
                                        ^id(id selfObj, id origRet) {
                                            UIView *tb = [LGFEdgeBlurManager shared].cachedTabBar;
-                                           if (tb && [origRet isKindOfClass:[UIView class]]) {
+                                           if ([origRet isKindOfClass:[UIView class]]) {
                                                LGFCloneGTokGlassFromTabBar(tb, (UIView *)origRet);
                                            }
                                            return origRet;
@@ -2843,75 +2924,98 @@ static void LGFInit(void) {
                                                },
                                                ^id(id selfObj, BOOL afterUpdates, id origRet) {
                                                    UIView *tb = [LGFEdgeBlurManager shared].cachedTabBar;
-                                                   if (tb && [origRet isKindOfClass:[UIView class]]) {
+                                                   if ([origRet isKindOfClass:[UIView class]]) {
+                                                       LGFCloneGTokGlassFromTabBar(tb, (UIView *)origRet);
+                                                   }
+                                                   return origRet;
+                                               });
+
+            LGFHookObjectWithBoolPrePostMethod(gClsTTKFakeTabBar,
+                                               NSSelectorFromString(@"snapshotViewAfterScreenUpdates:"),
+                                               ^(id selfObj, BOOL afterUpdates) {
+                                                   UIView *tb = [LGFEdgeBlurManager shared].cachedTabBar;
+                                                   if (tb && tb.window) {
+                                                       LGFEnforceGTokGlassStyle(tb);
+                                                       [[LGFEdgeBlurManager shared] hideTikTokTabBarBackgrounds:tb];
+                                                   }
+                                               },
+                                               ^id(id selfObj, BOOL afterUpdates, id origRet) {
+                                                   UIView *tb = [LGFEdgeBlurManager shared].cachedTabBar;
+                                                   if ([origRet isKindOfClass:[UIView class]]) {
                                                        LGFCloneGTokGlassFromTabBar(tb, (UIView *)origRet);
                                                    }
                                                    return origRet;
                                                });
         }
 
-        // 2. Player hooks (invalidate portal source on window re-attach after Profile pop)
-        LGFHookVoidMethod(gClsTTKFeedPlayerContainer, @selector(didMoveToWindow), ^(id selfObj) {
-            UIView *v = (UIView *)selfObj;
-            if (v.window) {
-                [gAllPlayers addObject:v];
-                LGFEdgeBlurManager *mgr = [LGFEdgeBlurManager shared];
-                if (mgr.currentPortalSource == v || mgr.lastLaidOutPlayer == v) {
-                    mgr.currentPortalSource = nil;
-                    mgr.lastLayoutApplied = NO;
+        if (gClsTTKTabBarController) {
+            void (^enforceOnTabBarCtrl)(id) = ^(id selfObj) {
+                UIView *tb = [LGFEdgeBlurManager shared].cachedTabBar;
+                if (tb && tb.window) {
+                    LGFEnforceGTokGlassStyle(tb);
+                    LGFScheduleDeferredGTokEnforce(tb);
+                    [[LGFEdgeBlurManager shared] hideTikTokTabBarBackgrounds:tb];
                 }
-            }
-        });
+            };
+            LGFHookBoolMethod(gClsTTKTabBarController, @selector(viewWillAppear:), ^(id selfObj, BOOL anim) {
+                enforceOnTabBarCtrl(selfObj);
+            });
+            LGFHookBoolMethod(gClsTTKTabBarController, @selector(viewDidAppear:), ^(id selfObj, BOOL anim) {
+                enforceOnTabBarCtrl(selfObj);
+            });
+            LGFHookBoolMethod(gClsTTKTabBarController, NSSelectorFromString(@"updateTabbarThemeWithTransparent:"), ^(id selfObj, BOOL tr) {
+                enforceOnTabBarCtrl(selfObj);
+            });
+            LGFHookVoidMethod(gClsTTKTabBarController, NSSelectorFromString(@"refreshTabbarThemeForSelectedButton"), ^(id selfObj) {
+                enforceOnTabBarCtrl(selfObj);
+            });
+            LGFHookVoidMethod(gClsTTKTabBarController, NSSelectorFromString(@"fillBackground"), ^(id selfObj) {
+                enforceOnTabBarCtrl(selfObj);
+            });
+            LGFHookBoolMethod(gClsTTKTabBarController, NSSelectorFromString(@"fillBackgroundColorWithTransparent:"), ^(id selfObj, BOOL tr) {
+                enforceOnTabBarCtrl(selfObj);
+            });
+        }
 
-        LGFHookVoidMethod(gClsAWEVideoPlayerView, @selector(didMoveToWindow), ^(id selfObj) {
+        // 2. Player hooks (scroll-safe: NEVER mutate subviews synchronously inside didMoveToWindow / removeFromSuperview!)
+        void (^onPlayerMovedToWindow)(id) = ^(id selfObj) {
             UIView *v = (UIView *)selfObj;
             if (v.window) {
                 [gAllPlayers addObject:v];
-                LGFEdgeBlurManager *mgr = [LGFEdgeBlurManager shared];
-                if (mgr.currentPortalSource == v || mgr.lastLaidOutPlayer == v) {
-                    mgr.currentPortalSource = nil;
-                    mgr.lastLayoutApplied = NO;
+                LGFCellBlurOverlay *ov = [gOverlayByPlayer objectForKey:v];
+                if (ov) {
+                    ov.currentPortalSource = nil;
+                    ov.lastLayoutApplied = NO;
                 }
+                [[LGFEdgeBlurManager shared] boostFpsForSeconds:0.8];
             }
-        });
+        };
+
+        if (gClsTTKFeedPlayerContainer) {
+            LGFHookVoidMethod(gClsTTKFeedPlayerContainer, @selector(didMoveToWindow), onPlayerMovedToWindow);
+            LGFHookObjArgMethod(gClsTTKFeedPlayerContainer, NSSelectorFromString(@"updatePlayerController:"), ^(id selfObj, id ctrl) {
+                LGFCellBlurOverlay *ov = [gOverlayByPlayer objectForKey:(UIView *)selfObj];
+                if (ov) [ov resetForReuse];
+            });
+        }
+        if (gClsAWEVideoPlayerView) {
+            LGFHookVoidMethod(gClsAWEVideoPlayerView, @selector(didMoveToWindow), onPlayerMovedToWindow);
+        }
 
         // 3. Progress bar hooks
         LGFHookVoidMethod(gClsProgressBar, @selector(didMoveToWindow), ^(id selfObj) {
             UIView *v = (UIView *)selfObj;
-            if (v.window) {
-                LGFTrackProgressBar(v);
-            }
+            if (v.window) LGFTrackProgressBar(v);
         });
-
         LGFHookVoidMethod(gClsProgressBar, @selector(layoutSubviews), ^(id selfObj) {
             LGFTrackProgressBar((UIView *)selfObj);
         });
-
         LGFHookVoidMethod(gClsDemaciaSlider, @selector(didMoveToWindow), ^(id selfObj) {
             UIView *v = (UIView *)selfObj;
-            if (v.window && LGFIsFeedProgressBar(v, v.window)) {
-                LGFTrackProgressBar(v);
-            }
+            if (v.window && LGFIsFeedProgressBar(v, v.window)) LGFTrackProgressBar(v);
         });
 
-        // 4. GTok Settings UI hooks for Compact Hotbar toggle
-        NSArray *settingsClasses = @[
-            gClsGTokSettingsVC ?: [NSNull null],
-            gClsGTokTabBarGlassVC ?: [NSNull null],
-            gClsGTokTabBarOrganizerVC ?: [NSNull null]
-        ];
-        for (id entry in settingsClasses) {
-            if (entry == [NSNull null]) continue;
-            Class vcCls = (Class)entry;
-            LGFHookBoolMethod(vcCls, @selector(viewDidAppear:), ^(id selfObj, BOOL animated) {
-                LGFAttachCompactToggleToVC((UIViewController *)selfObj);
-            });
-            LGFHookVoidMethod(vcCls, @selector(viewDidLayoutSubviews), ^(id selfObj) {
-                LGFAttachCompactToggleToVC((UIViewController *)selfObj);
-            });
-        }
-
-        // 5. Account switch hooks (Double-tap Profile button to switch account)
+        // 4. Account switch hooks (Double-tap Profile button in hotbar to switch accounts)
         if (gClsTTKHybridABTest) {
             Class abMeta = object_getClass(gClsTTKHybridABTest);
             LGFHookObjectMethod(abMeta, NSSelectorFromString(@"profileTabDoubleTapSwitchConfig"), ^id(id selfObj, id origRet) {
