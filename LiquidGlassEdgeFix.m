@@ -888,11 +888,11 @@ static BOOL LGFMethodReturnStartsWith(id obj, SEL sel, const char *prefix) {
 
 static BOOL LGFAnalyzeLumaRowIsBlack(const uint8_t *samples, NSInteger count, BOOL isVideoRangeYUV) {
     if (!samples || count < 6) return NO;
-    // Video-range YUV ('420v') black is Y=16 (compressed black bars up to Y~28).
-    // Full-range RGB/YUV ('420f') black is 0 (compressed black bars up to ~20).
-    NSInteger blackThresh = isVideoRangeYUV ? 28 : 20;
-    NSInteger meanMax = isVideoRangeYUV ? 23 : 15;
-    NSInteger brightPeakThresh = isVideoRangeYUV ? 48 : 40;
+    // Video-range YUV ('420v') black is Y=16 (compressed black bars up to Y~25).
+    // Full-range RGB/YUV ('420f' / CGImage) black is 0 (compressed black bars up to ~16).
+    NSInteger blackThresh = isVideoRangeYUV ? 25 : 16;
+    NSInteger meanMax = isVideoRangeYUV ? 21 : 11;
+    NSInteger brightPeakThresh = isVideoRangeYUV ? 40 : 30;
 
     NSInteger sum = 0;
     NSInteger darkCount = 0;
@@ -912,12 +912,11 @@ static BOOL LGFAnalyzeLumaRowIsBlack(const uint8_t *samples, NSInteger count, BO
     double mean = (double)sum / (double)count;
     double darkFrac = (double)darkCount / (double)count;
 
-    // Require uniform near-black band across the bottom strip
-    if (darkFrac >= 0.85 && mean <= meanMax && brightCount <= 1) {
+    // Real black bar (any height) is uniformly black across the strip — avoid false hits on dark scenes!
+    if (darkFrac >= 0.90 && mean <= meanMax && brightCount == 0 && (maxVal - minVal) <= 18) {
         return YES;
     }
-    // Also catch solid dark-gray letterbox bars (very low variance and very dark)
-    if (darkFrac >= 0.78 && mean <= (meanMax + 3) && (maxVal - minVal) <= 14) {
+    if (darkFrac >= 0.85 && mean <= (meanMax + 2) && brightCount == 0 && (maxVal - minVal) <= 10) {
         return YES;
     }
     return NO;
@@ -1164,7 +1163,7 @@ static BOOL LGFSampleUIImageBottomIsBlack(UIImage *img, CGFloat normYStart, CGFl
             SEL sel = NSSelectorFromString(@"filterWithType:");
             id filter = ((id (*)(Class, SEL, NSString *))objc_msgSend)(gClsCAFilter, sel, @"gaussianBlur");
             if (filter) {
-                [filter setValue:@36 forKey:@"inputRadius"];
+                [filter setValue:@30 forKey:@"inputRadius"];
                 [filter setValue:@YES forKey:@"inputNormalizeEdges"];
                 @try {
                     [filter setValue:@"low" forKey:@"inputQuality"];
@@ -1180,16 +1179,16 @@ static BOOL LGFSampleUIImageBottomIsBlack(UIImage *img, CGFloat normYStart, CGFl
             [_hostView addSubview:_fallbackBlurView];
         }
 
-        // Matte veil starts cleanly at alpha 0.00 so there is zero dark line at the top edge
+        // Ultra-subtle matte veil starting cleanly at alpha 0.00 (no dark line, natural Reels glow)
         _matteVeilView = [[UIView alloc] initWithFrame:CGRectZero];
         _matteVeilView.userInteractionEnabled = NO;
         _matteVeilView.backgroundColor = [UIColor clearColor];
         _matteVeilLayer = [CAGradientLayer layer];
         _matteVeilLayer.colors = @[
-            (id)[UIColor colorWithRed:0.04 green:0.04 blue:0.05 alpha:0.00].CGColor,
-            (id)[UIColor colorWithRed:0.04 green:0.04 blue:0.05 alpha:0.12].CGColor,
-            (id)[UIColor colorWithRed:0.04 green:0.04 blue:0.05 alpha:0.30].CGColor,
-            (id)[UIColor colorWithRed:0.03 green:0.03 blue:0.04 alpha:0.48].CGColor
+            (id)[UIColor colorWithRed:0.03 green:0.03 blue:0.04 alpha:0.00].CGColor,
+            (id)[UIColor colorWithRed:0.03 green:0.03 blue:0.04 alpha:0.06].CGColor,
+            (id)[UIColor colorWithRed:0.03 green:0.03 blue:0.04 alpha:0.18].CGColor,
+            (id)[UIColor colorWithRed:0.02 green:0.02 blue:0.03 alpha:0.30].CGColor
         ];
         _matteVeilLayer.startPoint = CGPointMake(0.5, 0.0);
         _matteVeilLayer.endPoint = CGPointMake(0.5, 1.0);
@@ -1205,7 +1204,8 @@ static BOOL LGFSampleUIImageBottomIsBlack(UIImage *img, CGFloat normYStart, CGFl
         @"setMatchesTransform:",
         @"setMatchesAlpha:",
         @"setHidesSourceView:",
-        @"setAllowsHitTesting:"
+        @"setAllowsHitTesting:",
+        @"setAllowsBackdropGroups:"
     ];
     for (NSString *selName in falseSetters) {
         SEL s = NSSelectorFromString(selName);
@@ -1467,18 +1467,35 @@ static BOOL LGFSampleUIImageBottomIsBlack(UIImage *img, CGFloat normYStart, CGFl
 }
 
 - (void)hideTikTokTabBarBackgrounds:(UIView *)tabBar {
-    if (!tabBar) return;
+    static BOOL sHidingTabBarBgs = NO;
+    if (!tabBar || sHidingTabBarBgs) return;
+    sHidingTabBarBgs = YES;
 
-    // Permanently suppress TikTok's dark tabBar background, blur, separator, and gradient views
-    // so black bars never reappear when opening/closing Comments, Settings, Profile, or other menus.
-    if (tabBar.backgroundColor && CGColorGetAlpha(tabBar.backgroundColor.CGColor) > 0.01) {
+    // Keep the floating hotbar completely transparent with ZERO black or colored backing bar!
+    tabBar.opaque = NO;
+    if (tabBar.backgroundColor && CGColorGetAlpha(tabBar.backgroundColor.CGColor) > 0.005) {
         tabBar.backgroundColor = [UIColor clearColor];
+    }
+
+    SEL getFullBarBgSel = NSSelectorFromString(@"liquidGlassFullBarBackgroundEnabled");
+    SEL setFullBarBgSel = NSSelectorFromString(@"setLiquidGlassFullBarBackgroundEnabled:");
+    if ([tabBar respondsToSelector:setFullBarBgSel]) {
+        BOOL isFullBarOn = YES;
+        if ([tabBar respondsToSelector:getFullBarBgSel]) {
+            isFullBarOn = ((BOOL (*)(id, SEL))objc_msgSend)(tabBar, getFullBarBgSel);
+        }
+        if (isFullBarOn) {
+            ((void (*)(id, SEL, BOOL))objc_msgSend)(tabBar, setFullBarBgSel, NO);
+        }
     }
 
     SEL topSepSel = NSSelectorFromString(@"setTabBarTopSeparatorHidden:animated:");
     if ([tabBar respondsToSelector:topSepSel]) {
         ((void (*)(id, SEL, BOOL, BOOL))objc_msgSend)(tabBar, topSepSel, YES, NO);
     }
+
+    UIView *glassView = LGFFindLiquidGlassChromeView(tabBar);
+    UIView *pillView = LGFFindSelectionPillView(tabBar, glassView);
 
     NSArray<NSString *> *bgViewSelectors = @[@"bgView", @"backgroundView", @"separatorLine", @"gradientView", @"blurView"];
     for (NSString *selName in bgViewSelectors) {
@@ -1487,7 +1504,8 @@ static BOOL LGFSampleUIImageBottomIsBlack(UIImage *img, CGFloat normYStart, CGFl
             id obj = ((id (*)(id, SEL))objc_msgSend)(tabBar, s);
             if ([obj isKindOfClass:[UIView class]]) {
                 UIView *bv = (UIView *)obj;
-                if (!LGFIsProtectedTabGlassView(bv) && ![bv isKindOfClass:[UIVisualEffectView class]]) {
+                BOOL protectsGlass = (bv == glassView || bv == pillView || (glassView && [glassView isDescendantOfView:bv]));
+                if (!protectsGlass && !LGFIsProtectedTabGlassView(bv)) {
                     if (!bv.hidden) bv.hidden = YES;
                     if (bv.alpha > 0.0) bv.alpha = 0.0;
                 }
@@ -1496,18 +1514,16 @@ static BOOL LGFSampleUIImageBottomIsBlack(UIImage *img, CGFloat normYStart, CGFl
     }
 
     UIView *ivarBg = LGFReadSwiftSubviewIvar(tabBar, "$__lazy_storage_$_bgView");
-    if (ivarBg && !LGFIsProtectedTabGlassView(ivarBg)) {
+    if (ivarBg && ivarBg != glassView && (!glassView || ![glassView isDescendantOfView:ivarBg])) {
         ivarBg.hidden = YES;
         ivarBg.alpha = 0.0;
     }
     UIView *ivarSep = LGFReadSwiftSubviewIvar(tabBar, "$__lazy_storage_$_separatorLine");
-    if (ivarSep && !LGFIsProtectedTabGlassView(ivarSep)) {
+    if (ivarSep && ivarSep != glassView && (!glassView || ![glassView isDescendantOfView:ivarSep])) {
         ivarSep.hidden = YES;
         ivarSep.alpha = 0.0;
     }
 
-    UIView *glassView = LGFFindLiquidGlassChromeView(tabBar);
-    UIView *pillView = LGFFindSelectionPillView(tabBar, glassView);
     CGFloat tbW = tabBar.bounds.size.width;
     CGFloat tbH = tabBar.bounds.size.height;
 
@@ -1519,15 +1535,23 @@ static BOOL LGFSampleUIImageBottomIsBlack(UIImage *img, CGFloat normYStart, CGFl
         guard++;
 
         if (v == glassView || v == pillView) continue;
-        if ([v isKindOfClass:[UIVisualEffectView class]]) {
-            for (UIView *child in v.subviews) [stack addObject:child];
-            continue;
-        }
+        if (glassView && ([v isDescendantOfView:glassView] || [glassView isDescendantOfView:v])) continue;
 
         NSString *cls = NSStringFromClass([v class]);
         BOOL isProtected = LGFIsProtectedTabGlassView(v);
+
+        // Hide any extra full-bar UIVisualEffectView outside the floating glass capsule
+        if ([v isKindOfClass:[UIVisualEffectView class]]) {
+            if (glassView && v.frame.size.width >= tbW * 0.92 && v.frame.size.height >= tbH * 0.65 && !isProtected) {
+                if (!v.hidden) v.hidden = YES;
+                if (v.alpha > 0.0) v.alpha = 0.0;
+            }
+            continue;
+        }
+
         BOOL isBgClass = !isProtected && (
             ([cls rangeOfString:@"TabBarBackground"].location != NSNotFound) ||
+            ([cls rangeOfString:@"FullBarBackground"].location != NSNotFound) ||
             (gClsTTKTabBarBlurView && [v isKindOfClass:gClsTTKTabBarBlurView]) ||
             [cls isEqualToString:@"TTKTabBarBlurView"] ||
             [cls containsString:@"Separator"] ||
@@ -1538,12 +1562,10 @@ static BOOL LGFSampleUIImageBottomIsBlack(UIImage *img, CGFloat normYStart, CGFl
         if (isBgClass || isHairline) {
             if (!v.hidden) v.hidden = YES;
             if (v.alpha > 0.0) v.alpha = 0.0;
-        } else if (!isProtected && v.frame.size.width >= tbW * 0.80 && v.frame.size.height >= tbH * 0.50 && v.backgroundColor) {
-            CGFloat r = 0, g = 0, b = 0, a = 0;
-            if ([v.backgroundColor getRed:&r green:&g blue:&b alpha:&a]) {
-                if (a > 0.05 && r < 0.12 && g < 0.12 && b < 0.12) {
-                    v.backgroundColor = [UIColor clearColor];
-                }
+        } else if (!isProtected && v.frame.size.width >= tbW * 0.80 && v.frame.size.height >= tbH * 0.45 && v.backgroundColor) {
+            CGFloat a = CGColorGetAlpha(v.backgroundColor.CGColor);
+            if (a > 0.02) {
+                v.backgroundColor = [UIColor clearColor];
             }
         }
 
@@ -1555,10 +1577,11 @@ static BOOL LGFSampleUIImageBottomIsBlack(UIImage *img, CGFloat normYStart, CGFl
     UIView *parent = tabBar.superview;
     if (parent) {
         for (UIView *sib in parent.subviews) {
-            if (sib == tabBar || sib == glassView || sib == pillView || [sib isKindOfClass:[UIVisualEffectView class]]) continue;
+            if (sib == tabBar || sib == glassView || sib == pillView) continue;
             if (LGFIsProtectedTabGlassView(sib)) continue;
             NSString *cls = NSStringFromClass([sib class]);
             if ([cls rangeOfString:@"TabBarBackground"].location != NSNotFound ||
+                [cls rangeOfString:@"FullBarBackground"].location != NSNotFound ||
                 (gClsTTKTabBarBlurView && [sib isKindOfClass:gClsTTKTabBarBlurView]) ||
                 [cls isEqualToString:@"TTKTabBarBlurView"]) {
                 if (!sib.hidden) sib.hidden = YES;
@@ -1566,6 +1589,7 @@ static BOOL LGFSampleUIImageBottomIsBlack(UIImage *img, CGFloat normYStart, CGFl
             }
         }
     }
+    sHidingTabBarBgs = NO;
 }
 
 - (void)searchViewTreeInWindow:(UIWindow *)win {
@@ -1671,10 +1695,13 @@ static BOOL LGFSampleUIImageBottomIsBlack(UIImage *img, CGFloat normYStart, CGFl
                           outTTPlayerView:(UIView * __autoreleasing *)outTTPlayer
                              outImageView:(UIImageView * __autoreleasing *)outImgView {
     CGRect playerRectInParent = [player convertRect:player.bounds toView:parent];
-    CGRect bestRect = playerRectInParent;
+    CGRect authoritativeRect = CGRectNull;
+    CGFloat authoritativeArea = 0.0;
+    CGRect fallbackRenderRect = CGRectNull;
+    CGFloat fallbackRenderArea = 0.0;
+
     CGFloat winW = win.bounds.size.width;
     CGFloat winH = win.bounds.size.height;
-    BOOL foundTighter = NO;
 
     UIView *foundTT = nil;
     UIImageView *foundImg = nil;
@@ -1693,9 +1720,7 @@ static BOOL LGFSampleUIImageBottomIsBlack(UIImage *img, CGFloat normYStart, CGFl
 
         NSString *cls = NSStringFromClass([v class]);
         if (!foundTT && ((gClsTTPlayerView && [v isKindOfClass:gClsTTPlayerView]) ||
-                         [cls containsString:@"TTPlayerView"] ||
-                         [cls containsString:@"TTMetalView"] ||
-                         [v respondsToSelector:NSSelectorFromString(@"playerController")])) {
+                         [cls containsString:@"TTPlayerView"])) {
             foundTT = v;
         }
         if (!foundImg && [v isKindOfClass:[UIImageView class]] && ((UIImageView *)v).image != nil) {
@@ -1705,26 +1730,28 @@ static BOOL LGFSampleUIImageBottomIsBlack(UIImage *img, CGFloat normYStart, CGFl
             }
         }
 
-        // Check videoAreaFrame on TTPlayerView / player container (verify CGRect encoding!)
+        // 1. Authoritative: videoAreaFrame on TTPlayerView (verified CGRect encoding!)
         if (LGFMethodReturnStartsWith(v, videoAreaSel, "{CGRect")) {
             CGRect va = ((CGRect (*)(id, SEL))objc_msgSend)(v, videoAreaSel);
             if (!CGRectIsEmpty(va) && va.size.width >= winW * 0.45 && va.size.height >= winH * 0.15) {
                 CGRect mapped = [v convertRect:va toView:parent];
-                if (!foundTighter || CGRectGetMaxY(mapped) < CGRectGetMaxY(bestRect)) {
-                    bestRect = mapped;
-                    foundTighter = YES;
+                CGFloat area = mapped.size.width * mapped.size.height;
+                if (area > authoritativeArea) {
+                    authoritativeArea = area;
+                    authoritativeRect = mapped;
                 }
             }
         }
 
-        // Check AVPlayerLayer videoRect
+        // 2. Authoritative: AVPlayerLayer videoRect
         if (gClsAVPlayerLayer && [v.layer isKindOfClass:gClsAVPlayerLayer] && [v.layer respondsToSelector:videoRectSel]) {
             CGRect vr = ((CGRect (*)(id, SEL))objc_msgSend)(v.layer, videoRectSel);
             if (!CGRectIsEmpty(vr) && vr.size.width >= winW * 0.45 && vr.size.height >= winH * 0.15) {
                 CGRect mapped = [v convertRect:vr toView:parent];
-                if (!foundTighter || CGRectGetMaxY(mapped) < CGRectGetMaxY(bestRect)) {
-                    bestRect = mapped;
-                    foundTighter = YES;
+                CGFloat area = mapped.size.width * mapped.size.height;
+                if (area > authoritativeArea) {
+                    authoritativeArea = area;
+                    authoritativeRect = mapped;
                 }
             }
         }
@@ -1732,36 +1759,35 @@ static BOOL LGFSampleUIImageBottomIsBlack(UIImage *img, CGFloat normYStart, CGFl
         for (CALayer *sublayer in v.layer.sublayers) {
             if (sublayer.hidden || sublayer.opacity < 0.05) continue;
             NSString *lcls = NSStringFromClass([sublayer class]);
-            BOOL isRenderLayer = (gClsAVPlayerLayer && [sublayer isKindOfClass:gClsAVPlayerLayer]) ||
-                                 [lcls containsString:@"Metal"] ||
-                                 [lcls containsString:@"EAGL"] ||
-                                 [lcls containsString:@"SampleBufferDisplayLayer"];
-            if (!isRenderLayer) continue;
-
-            CGRect mapped = CGRectZero;
             if (gClsAVPlayerLayer && [sublayer isKindOfClass:gClsAVPlayerLayer] && [sublayer respondsToSelector:videoRectSel]) {
                 CGRect vr = ((CGRect (*)(id, SEL))objc_msgSend)(sublayer, videoRectSel);
-                if (!CGRectIsEmpty(vr) && vr.size.height >= winH * 0.15) {
-                    mapped = [sublayer convertRect:vr toLayer:parent.layer];
+                if (!CGRectIsEmpty(vr) && vr.size.width >= winW * 0.45 && vr.size.height >= winH * 0.15) {
+                    CGRect mapped = [sublayer convertRect:vr toLayer:parent.layer];
+                    CGFloat area = mapped.size.width * mapped.size.height;
+                    if (area > authoritativeArea) {
+                        authoritativeArea = area;
+                        authoritativeRect = mapped;
+                    }
                 }
-            }
-            if (CGRectIsEmpty(mapped)) {
-                mapped = [v.layer convertRect:sublayer.frame toLayer:parent.layer];
-            }
-            if (mapped.size.width >= winW * 0.45 && mapped.size.height >= winH * 0.15) {
-                if (!foundTighter || CGRectGetMaxY(mapped) < CGRectGetMaxY(bestRect)) {
-                    bestRect = mapped;
-                    foundTighter = YES;
+            } else if ([lcls containsString:@"Metal"] || [lcls containsString:@"EAGL"] || [lcls containsString:@"SampleBufferDisplayLayer"]) {
+                CGRect mapped = [v.layer convertRect:sublayer.frame toLayer:parent.layer];
+                if (mapped.size.width >= winW * 0.45 && mapped.size.height >= winH * 0.15) {
+                    CGFloat area = mapped.size.width * mapped.size.height;
+                    if (area > fallbackRenderArea) {
+                        fallbackRenderArea = area;
+                        fallbackRenderRect = mapped;
+                    }
                 }
             }
         }
 
-        if (v != player && ([cls containsString:@"TTMetalView"] || [cls containsString:@"Render"] || [cls containsString:@"GLView"])) {
+        if (v != player && ([cls containsString:@"TTMetalView"] || [cls containsString:@"GLView"])) {
             CGRect vr = [v convertRect:v.bounds toView:parent];
             if (vr.size.width >= winW * 0.45 && vr.size.height >= winH * 0.15) {
-                if (!foundTighter || CGRectGetMaxY(vr) < CGRectGetMaxY(bestRect)) {
-                    bestRect = vr;
-                    foundTighter = YES;
+                CGFloat area = vr.size.width * vr.size.height;
+                if (area > fallbackRenderArea) {
+                    fallbackRenderArea = area;
+                    fallbackRenderRect = vr;
                 }
             }
         }
@@ -1773,7 +1799,9 @@ static BOOL LGFSampleUIImageBottomIsBlack(UIImage *img, CGFloat normYStart, CGFl
 
     if (outTTPlayer) *outTTPlayer = foundTT;
     if (outImgView) *outImgView = foundImg;
-    return bestRect;
+    if (!CGRectIsNull(authoritativeRect)) return authoritativeRect;
+    if (!CGRectIsNull(fallbackRenderRect)) return fallbackRenderRect;
+    return playerRectInParent;
 }
 
 - (BOOL)sampleBlackBottomForOverlay:(LGFCellBlurOverlay *)ov
@@ -1956,6 +1984,14 @@ static BOOL LGFSampleUIImageBottomIsBlack(UIImage *img, CGFloat normYStart, CGFl
 
     if (now - ov.lastUnclipCheckTime >= 0.8) {
         ov.lastUnclipCheckTime = now;
+        // CRITICAL: Unclip player.superview and ancestors up to (but NOT including) cell,
+        // because TikTok clips player wrappers right at the top of the dock (~760pt)!
+        UIView *anc = parent;
+        while (anc && anc != cell && anc != win) {
+            if (anc.clipsToBounds) anc.clipsToBounds = NO;
+            if (anc.layer.masksToBounds) anc.layer.masksToBounds = NO;
+            anc = anc.superview;
+        }
         [self hideTikTokBuiltInCellBottomViewsInCell:cell];
     }
 
@@ -1975,7 +2011,13 @@ static BOOL LGFSampleUIImageBottomIsBlack(UIImage *img, CGFloat normYStart, CGFl
     // Map settled dock top edge from cell/screen into parent's local Y
     CGFloat cellTopInParent = cell ? CGRectGetMinY([cell convertRect:cell.bounds toView:parent]) : 0.0;
     CGFloat cellBottomInParent = cell ? CGRectGetMaxY([cell convertRect:cell.bounds toView:parent]) : winH;
-    CGFloat seamInParent = cellTopInParent + edgeInWin;
+    CGFloat dockSeamInParent = cellTopInParent + edgeInWin;
+
+    // Anchor seam right at the actual bottom of the video (eliminates any black gap between video & dock!)
+    CGFloat playerBottomInParent = CGRectGetMaxY(playerRectInParent);
+    CGFloat videoBottomInParent = CGRectGetMaxY(videoRectInParent);
+    CGFloat actualVideoBottom = MIN(playerBottomInParent, videoBottomInParent);
+    CGFloat seamInParent = MIN(actualVideoBottom, dockSeamInParent);
 
     // Detect whether player is currently raised/shrunk by Comments panel (NOT a black-bottom video!)
     BOOL isPlayerRaisedForComments = (playerRectInWin.size.height < winH * 0.65 &&
@@ -1992,9 +2034,12 @@ static BOOL LGFSampleUIImageBottomIsBlack(UIImage *img, CGFloat normYStart, CGFl
         isBlackBottom = ov.lastFullScreenBlackBottom;
         seamInParent = ov.lastFullScreenSeamInParent;
     } else {
-        // 1. Geometry check: if rendered video stops >= 2.5pt above the dock, there is a black bar!
-        CGFloat videoBottomInParent = CGRectGetMaxY(videoRectInParent);
-        BOOL geometryGapBlack = (videoBottomInParent < seamInParent - 2.5);
+        // 1. Geometry check:
+        //    - Letterboxed video inside player (video ends > 3pt above player bottom), OR
+        //    - Short video ending far above dock (> 36pt above dock top)
+        BOOL letterboxInsidePlayer = (videoBottomInParent < playerBottomInParent - 3.0);
+        BOOL shortAboveDock = (actualVideoBottom < dockSeamInParent - 36.0);
+        BOOL geometryGapBlack = (letterboxInsidePlayer || shortAboveDock);
 
         // 2. Pixel check: cover UIImageView anytime; live TTPlayerView.copyPixelBuffer ONLY when settled & centered!
         BOOL pixelBlack = NO;
@@ -2011,7 +2056,9 @@ static BOOL LGFSampleUIImageBottomIsBlack(UIImage *img, CGFloat normYStart, CGFl
         ov.lastFullScreenBlackBottom = isBlackBottom;
     }
 
-    CGFloat overlap = 28.0;
+    // Tight 8pt feather right at the video's bottom edge:
+    // keeps video & description 100% sharp (does NOT encroach onto the video!) while melting the seam invisibly.
+    CGFloat overlap = 8.0;
     CGFloat hostTopY = MAX(cellTopInParent, seamInParent - overlap);
     CGFloat hostBottomY = MAX(hostTopY + 1.0, MAX(cellBottomInParent, cellTopInParent + winH));
     CGFloat totalH = MAX(1.0, hostBottomY - hostTopY);
@@ -2122,7 +2169,7 @@ static BOOL LGFSampleUIImageBottomIsBlack(UIImage *img, CGFloat normYStart, CGFl
     CGFloat realBottomInHost = MIN(actualTotalH, MAX(0.0, pMaxY - actualHostTopY));
 
     ov.realClip.frame = CGRectMake(0.0, 0.0, hostFrame.size.width, realBottomInHost);
-    CGFloat mirrorY = MAX(0.0, realBottomInHost - 2.0);
+    CGFloat mirrorY = MAX(0.0, realBottomInHost - 1.0);
     ov.mirrorClip.frame = CGRectMake(0.0, mirrorY, hostFrame.size.width, MAX(0.0, actualTotalH - mirrorY));
 
     CGFloat topCenterY = (py - actualHostTopY) + playerH * 0.5;
@@ -2137,7 +2184,7 @@ static BOOL LGFSampleUIImageBottomIsBlack(UIImage *img, CGFloat normYStart, CGFl
     }
 
     CGFloat effectiveH = MAX(1.0, pMaxY - py);
-    CGFloat mirrorCenterY = effectiveH - playerH * 0.5 - 2.0;
+    CGFloat mirrorCenterY = effectiveH - playerH * 0.5 - 1.0;
     if (ov.portalBottom) {
         ov.portalBottom.bounds = CGRectMake(0.0, 0.0, playerW, playerH);
         ov.portalBottom.center = CGPointMake(playerMidX, mirrorCenterY);
@@ -2833,14 +2880,29 @@ static void LGFInit(void) {
 
         LGFHookObjArgMethod(tabCls, NSSelectorFromString(@"updateBackgroundColor:"), ^(id selfObj, id arg) {
             UIView *v = (UIView *)selfObj;
-            [[LGFEdgeBlurManager shared] hideTikTokTabBarBackgrounds:v];
             LGFEnforceGTokGlassStyle(v);
+            [[LGFEdgeBlurManager shared] hideTikTokTabBarBackgrounds:v];
         });
 
         LGFHookDoubleMethod(tabCls, NSSelectorFromString(@"updateBackgroundAlpha:"), ^(id selfObj, CGFloat arg) {
             UIView *v = (UIView *)selfObj;
-            [[LGFEdgeBlurManager shared] hideTikTokTabBarBackgrounds:v];
             LGFEnforceGTokGlassStyle(v);
+            [[LGFEdgeBlurManager shared] hideTikTokTabBarBackgrounds:v];
+        });
+
+        LGFHookDoubleMethod(tabCls, NSSelectorFromString(@"updateCompactTabBarBackgroundAlpha:"), ^(id selfObj, CGFloat arg) {
+            UIView *v = (UIView *)selfObj;
+            [[LGFEdgeBlurManager shared] hideTikTokTabBarBackgrounds:v];
+        });
+
+        LGFHookBoolMethod(tabCls, NSSelectorFromString(@"setLiquidGlassFullBarBackgroundEnabled:"), ^(id selfObj, BOOL enabled) {
+            if (!enabled) return;
+            UIView *v = (UIView *)selfObj;
+            SEL s = NSSelectorFromString(@"setLiquidGlassFullBarBackgroundEnabled:");
+            if ([v respondsToSelector:s]) {
+                ((void (*)(id, SEL, BOOL))objc_msgSend)(v, s, NO);
+            }
+            [[LGFEdgeBlurManager shared] hideTikTokTabBarBackgrounds:v];
         });
 
         LGFHookBoolMethod(tabCls, @selector(setHidden:), ^(id selfObj, BOOL hidden) {
